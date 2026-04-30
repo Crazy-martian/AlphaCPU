@@ -50,7 +50,7 @@ ssh nv4090   # Host alias defined in ~/.ssh/config
 ```bash
 ./scripts/deploy.sh
 ```
-This rsyncs the working tree to `nv4090:~/WORK/alphacpu`, excluding `.git`, generated binaries, and CSV files.
+This uses `rsync` to push only changed files to `nv4090:~/WORK/alphacpu`. Unchanged files are skipped via delta comparison, so repeated syncs are fast. The `--delete` flag removes stale files on the remote that were deleted locally. Excludes: `.git`, generated binaries, CSVs, and cache files.
 
 **Build and run remotely**
 ```bash

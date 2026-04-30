@@ -5,7 +5,7 @@ REMOTE_HOST="nv4090"
 REMOTE_DIR="~/WORK/alphacpu"
 
 echo "Syncing local workspace to ${REMOTE_HOST}:${REMOTE_DIR} ..."
-rsync -avz \
+rsync -avz --delete \
   --exclude='.git' \
   --exclude='.claude' \
   --exclude='*.csv' \
