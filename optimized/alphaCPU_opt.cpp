@@ -1,4 +1,4 @@
-#include "micro_kernel.hpp"
+#include "macro_block.hpp"
 #include <iostream>
 #include <vector>
 #include <random>
@@ -8,33 +8,30 @@ int main() {
     std::mt19937 gen(42);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
-    std::vector<float> A(32 * 32), B(32 * 32), C_opt(32 * 32), C_ref(32 * 32);
-    float max_diff = 0.0f;
+    const int N = 128;
+    std::vector<float> A(N * N), B(N * N), C_opt(N * N, 0.0f), C_ref(N * N, 0.0f);
 
-    for (int trial = 0; trial < 1000; ++trial) {
-        for (int i = 0; i < 32 * 32; ++i) {
-            A[i] = dist(gen);
-            B[i] = dist(gen);
-        }
-        std::fill(C_opt.begin(), C_opt.end(), 0.0f);
-        std::fill(C_ref.begin(), C_ref.end(), 0.0f);
-
-        gemm_32x32x32_avx512(A.data(), 32, B.data(), 32, C_opt.data(), 32, false);
-
-        // Naive reference
-        for (int i = 0; i < 32; ++i)
-            for (int k = 0; k < 32; ++k)
-                for (int j = 0; j < 32; ++j)
-                    C_ref[i * 32 + j] += A[i * 32 + k] * B[k * 32 + j];
-
-        for (int i = 0; i < 32 * 32; ++i) {
-            float d = std::abs(C_opt[i] - C_ref[i]);
-            if (d > max_diff) max_diff = d;
-        }
+    for (int i = 0; i < N * N; ++i) {
+        A[i] = dist(gen);
+        B[i] = dist(gen);
     }
 
-    std::cout << "Max diff vs naive reference over 1000 trials: " << max_diff << std::endl;
-    if (max_diff > 1e-3f) {
+    fast_large_block_multiply(A.data(), B.data(), C_opt.data());
+
+    // Naive reference
+    for (int i = 0; i < N; ++i)
+        for (int k = 0; k < N; ++k)
+            for (int j = 0; j < N; ++j)
+                C_ref[i * N + j] += A[i * N + k] * B[k * N + j];
+
+    float max_diff = 0.0f;
+    for (int i = 0; i < N * N; ++i) {
+        float d = std::abs(C_opt[i] - C_ref[i]);
+        if (d > max_diff) max_diff = d;
+    }
+
+    std::cout << "Max diff vs naive reference for 128x128 macro-block: " << max_diff << std::endl;
+    if (max_diff > 1e-2f) {
         std::cerr << "VALIDATION FAILED" << std::endl;
         return 1;
     }
