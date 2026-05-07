@@ -11,6 +11,7 @@
 #include "benchmark.hpp"
 #include "macro_block.hpp"
 #include "parallel.hpp"
+#include "edge_handler.hpp"
 
 std::vector<float> read_matrix_from_csv(const std::string& filename, int rows, int cols) {
     std::vector<float> matrix(rows * cols);
@@ -122,6 +123,10 @@ std::vector<float> matrix_multiply(
             }
         });
 
+    // Handle tail rows when M is not divisible by block size
+    multiply_m_tail(A.data(), M, K, B.data(), N, C.data(),
+                    LARGE_BLOCK_ROWS, LARGE_BLOCK_COLS);
+
     return C;
 }
 
@@ -145,8 +150,8 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (M % LARGE_BLOCK_ROWS != 0 || N % LARGE_BLOCK_COLS != 0 || K % LARGE_BLOCK_ROWS != 0) {
-        std::cerr << "错误: m/n/k 都必须是大块大小(" << LARGE_BLOCK_ROWS << ")的整数倍" << std::endl;
+    if (N % LARGE_BLOCK_COLS != 0 || K % LARGE_BLOCK_ROWS != 0) {
+        std::cerr << "错误: n/k 都必须是大块大小(" << LARGE_BLOCK_ROWS << ")的整数倍 (m 可以为任意正整数)" << std::endl;
         return 1;
     }
 
