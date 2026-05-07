@@ -1,1 +1,5 @@
 remote/
+optimized/alphaCPU_opt
+optimized/alphaCPU_opt_16
+optimized/alphaCPU_opt_32
+optimized/alphaCPU_opt_64
