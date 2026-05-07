@@ -6,11 +6,28 @@
 
 // AVX512 configuration and block parameters
 const int AVX512_FLOAT_WIDTH = 16;
-const int SMALL_BLOCK_ROWS = 32;
-const int SMALL_BLOCK_COLS = 32;
+
+#ifndef SMALL_BLOCK_ROWS
+#define SMALL_BLOCK_ROWS 32
+#endif
+#ifndef SMALL_BLOCK_COLS
+#define SMALL_BLOCK_COLS 32
+#endif
+
 const int LARGE_BLOCK_FACTOR = 4;
 const int LARGE_BLOCK_ROWS = SMALL_BLOCK_ROWS * LARGE_BLOCK_FACTOR;
 const int LARGE_BLOCK_COLS = SMALL_BLOCK_COLS * LARGE_BLOCK_FACTOR;
+
+// Dispatch to the correct micro-kernel based on compile-time block size
+#if SMALL_BLOCK_ROWS == 16
+    #define GEMM_KERNEL gemm_16x16x16_avx512
+#elif SMALL_BLOCK_ROWS == 32
+    #define GEMM_KERNEL gemm_32x32x32_avx512
+#elif SMALL_BLOCK_ROWS == 64
+    #define GEMM_KERNEL gemm_64x64x64_avx512
+#else
+    #error "Unsupported SMALL_BLOCK_ROWS value. Must be 16, 32, or 64."
+#endif
 
 // AlphaTensor 4x4 block matrix fast multiplication coefficient tables
 const float U[49][16] = {
@@ -265,7 +282,7 @@ inline void fast_large_block_multiply(const float* A, const float* B, float* C) 
 
         float* M_k = M_data + k * M_block_size;
 
-        gemm_32x32x32_avx512(
+        GEMM_KERNEL(
             A_linear_workspace.data(), SMALL_BLOCK_COLS,
             B_linear_workspace.data(), SMALL_BLOCK_ROWS,
             M_k, SMALL_BLOCK_ROWS,
