@@ -1,10 +1,20 @@
+#include "benchmark.hpp"
 #include <iostream>
-#include <immintrin.h>
+#include <vector>
 
 int main() {
-    __m512 test = _mm512_set1_ps(1.0f);
-    float out[16];
-    _mm512_storeu_ps(out, test);
-    std::cout << "AVX-512 stub OK, sum=" << out[0] * 16 << std::endl;
+    std::vector<float> a(1024 * 1024, 1.0f);
+    std::vector<float> b(1024 * 1024, 1.0f);
+    std::vector<float> c(1024 * 1024, 0.0f);
+
+    auto bench = Benchmark::run([&]() {
+        for (size_t i = 0; i < c.size(); ++i) {
+            c[i] = a[i] + b[i];
+        }
+    }, 1024, 1024, 1024, 2, 10);
+
+    std::cout << "median=" << bench.median_ms << " ms"
+              << " min=" << bench.min_ms << " max=" << bench.max_ms
+              << " gflops=" << bench.gflops << std::endl;
     return 0;
 }
