@@ -36,3 +36,18 @@ Build: g++ -O3 -march=native -mavx512f -mavx512dq -fopenmp
 
 Tested M values: 1, 31, 33, 127, 129, 511, 513 (N=K=4096)
 All passed with max diff < 5e-4.
+
+### INT8 Feasibility Study
+
+**Method:** Random 128×128 A/B in [-1, 1], quantized to int8 with scale=127, run AlphaTensor int32 decomposition, dequantize with 1/127², compare to fp32 naive reference.
+
+**Results:**
+- AlphaTensor int32 vs naive int32: **max_int32_diff = 0** (exact integer arithmetic)
+- Dequantized vs fp32 reference: **max_diff ≈ 0.084**, **max_abs_ref ≈ 17.2**
+- Relative error spikes on near-zero elements; absolute error is ~0.5% of output range
+
+**Conclusion:**
+- The 49-multiplication decomposition is **exactly correct in int32 arithmetic**.
+- Quantization error is bounded and acceptable for typical LLM activation magnitudes.
+- Current int8 path is scalar-only; vectorization (AVX-512 int8/DP instructions) would be needed for performance parity with fp32.
+- **Feasible for llama.cpp deployment**, pending AVX-512 int8 micro-kernel and optimized linear combination kernels.

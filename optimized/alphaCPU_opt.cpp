@@ -12,6 +12,7 @@
 #include "macro_block.hpp"
 #include "parallel.hpp"
 #include "edge_handler.hpp"
+#include "micro_kernel_int8.hpp"
 
 std::vector<float> read_matrix_from_csv(const std::string& filename, int rows, int cols) {
     std::vector<float> matrix(rows * cols);
@@ -135,6 +136,73 @@ bool check_avx512_support() {
 }
 
 int main(int argc, char* argv[]) {
+    if (argc == 2 && std::string(argv[1]) == "--test-int8") {
+        const int size = 128;
+        const int total = size * size;
+        const float scale = 127.0f;
+
+        std::vector<float> A_fp32(total);
+        std::vector<float> B_fp32(total);
+        std::mt19937 gen(12345);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (int i = 0; i < total; ++i) {
+            A_fp32[i] = dist(gen);
+            B_fp32[i] = dist(gen);
+        }
+
+        std::vector<int8_t> A_i8(total);
+        std::vector<int8_t> B_i8(total);
+        for (int i = 0; i < total; ++i) {
+            A_i8[i] = static_cast<int8_t>(std::round(A_fp32[i] * scale));
+            B_i8[i] = static_cast<int8_t>(std::round(B_fp32[i] * scale));
+        }
+
+        std::vector<int32_t> C_i32(total, 0);
+        fast_large_block_multiply_int8(A_i8.data(), B_i8.data(), C_i32.data());
+
+        std::vector<float> C_dequant(total);
+        for (int i = 0; i < total; ++i) {
+            C_dequant[i] = static_cast<float>(C_i32[i]) / (scale * scale);
+        }
+
+        std::vector<int32_t> C_naive_i32(total, 0);
+        for (int i = 0; i < size; ++i)
+            for (int k = 0; k < size; ++k)
+                for (int j = 0; j < size; ++j)
+                    C_naive_i32[i * size + j] += static_cast<int32_t>(A_i8[i * size + k]) * static_cast<int32_t>(B_i8[k * size + j]);
+
+        int32_t max_int32_diff = 0;
+        for (int i = 0; i < total; ++i) {
+            int32_t d = std::abs(C_i32[i] - C_naive_i32[i]);
+            if (d > max_int32_diff) max_int32_diff = d;
+        }
+
+        std::vector<float> C_ref(total, 0.0f);
+        for (int i = 0; i < size; ++i)
+            for (int k = 0; k < size; ++k)
+                for (int j = 0; j < size; ++j)
+                    C_ref[i * size + j] += A_fp32[i * size + k] * B_fp32[k * size + j];
+
+        double max_diff = 0.0;
+        double max_rel_error = 0.0;
+        double max_abs_ref = 0.0;
+        for (int i = 0; i < total; ++i) {
+            double diff = std::abs(C_dequant[i] - C_ref[i]);
+            if (diff > max_diff) max_diff = diff;
+            if (std::abs(C_ref[i]) > max_abs_ref) max_abs_ref = std::abs(C_ref[i]);
+            if (std::abs(C_ref[i]) > 1e-7) {
+                double rel = diff / std::abs(C_ref[i]);
+                if (rel > max_rel_error) max_rel_error = rel;
+            }
+        }
+
+        std::cout << "INT8 test: max_int32_diff=" << max_int32_diff
+                  << " max_diff=" << max_diff
+                  << " max_abs_ref=" << max_abs_ref
+                  << " max_rel_error=" << max_rel_error << std::endl;
+        return 0;
+    }
+
     if (argc != 5) {
         std::cerr << "用法: " << argv[0] << " <matrix_a_csv_path> <m> <n> <k>" << std::endl;
         return 1;
