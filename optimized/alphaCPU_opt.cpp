@@ -1,40 +1,199 @@
-#include "macro_block.hpp"
 #include <iostream>
 #include <vector>
-#include <random>
+#include <fstream>
+#include <sstream>
 #include <cmath>
+#include <cstring>
+#include <chrono>
+#include <random>
+#include <immintrin.h>
 
-int main() {
-    std::mt19937 gen(42);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+#include "benchmark.hpp"
+#include "macro_block.hpp"
+#include "parallel.hpp"
 
-    const int N = 128;
-    std::vector<float> A(N * N), B(N * N), C_opt(N * N, 0.0f), C_ref(N * N, 0.0f);
-
-    for (int i = 0; i < N * N; ++i) {
-        A[i] = dist(gen);
-        B[i] = dist(gen);
+std::vector<float> read_matrix_from_csv(const std::string& filename, int rows, int cols) {
+    std::vector<float> matrix(rows * cols);
+    std::ifstream file(filename);
+    if (!file.is_open()) {
+        throw std::runtime_error("无法打开文件: " + filename);
     }
-
-    fast_large_block_multiply(A.data(), B.data(), C_opt.data());
-
-    // Naive reference
-    for (int i = 0; i < N; ++i)
-        for (int k = 0; k < N; ++k)
-            for (int j = 0; j < N; ++j)
-                C_ref[i * N + j] += A[i * N + k] * B[k * N + j];
-
-    float max_diff = 0.0f;
-    for (int i = 0; i < N * N; ++i) {
-        float d = std::abs(C_opt[i] - C_ref[i]);
-        if (d > max_diff) max_diff = d;
+    std::string line;
+    int row_idx = 0;
+    while (std::getline(file, line) && row_idx < rows) {
+        if (line.empty()) continue;
+        std::stringstream ss(line);
+        std::string cell;
+        int col_idx = 0;
+        while (std::getline(ss, cell, ',') && col_idx < cols) {
+            cell.erase(0, cell.find_first_not_of(" \t\r\n"));
+            cell.erase(cell.find_last_not_of(" \t\r\n") + 1);
+            matrix[row_idx * cols + col_idx++] = std::stof(cell);
+        }
+        if (col_idx < cols) {
+            throw std::runtime_error("文件格式错误: 第" + std::to_string(row_idx + 1) +
+                                   "行只有" + std::to_string(col_idx) +
+                                   "列，期望" + std::to_string(cols) + "列");
+        }
+        row_idx++;
     }
+    if (row_idx < rows) {
+        throw std::runtime_error("文件格式错误: 文件只有" + std::to_string(row_idx) +
+                               "行，期望" + std::to_string(rows) + "行");
+    }
+    file.close();
+    return matrix;
+}
 
-    std::cout << "Max diff vs naive reference for 128x128 macro-block: " << max_diff << std::endl;
-    if (max_diff > 1e-2f) {
-        std::cerr << "VALIDATION FAILED" << std::endl;
+std::vector<float> generate_random_matrix(int rows, int cols) {
+    std::vector<float> matrix(rows * cols);
+    std::mt19937 gen(12345);
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    for (int i = 0; i < rows * cols; ++i) {
+        matrix[i] = dist(gen);
+    }
+    return matrix;
+}
+
+std::vector<float> matrix_multiply(
+    const std::vector<float>& A, int M, int K,
+    const std::vector<float>& B, int N) {
+
+    std::vector<float> C(M * N, 0.0f);
+
+    const int large_blocks_M = M / LARGE_BLOCK_ROWS;
+    const int large_blocks_K = K / LARGE_BLOCK_COLS;
+    const int large_blocks_N = N / LARGE_BLOCK_ROWS;
+
+    const size_t block_size = LARGE_BLOCK_ROWS * LARGE_BLOCK_COLS;
+
+    parallel_for_2d(0, large_blocks_M, 0, large_blocks_N,
+        [&](int i, int j) {
+            thread_local std::vector<float> A_flat_workspace(block_size);
+            thread_local std::vector<float> B_flat_workspace(block_size);
+            thread_local std::vector<float> C_block_workspace(LARGE_BLOCK_ROWS * LARGE_BLOCK_ROWS);
+
+            std::memset(C_block_workspace.data(), 0, LARGE_BLOCK_ROWS * LARGE_BLOCK_ROWS * sizeof(float));
+
+            for (int k = 0; k < large_blocks_K; ++k) {
+                const int global_row_start = i * LARGE_BLOCK_ROWS;
+                const int global_col_start = k * LARGE_BLOCK_COLS;
+
+                // Extract A block
+                for (int r = 0; r < LARGE_BLOCK_ROWS; ++r) {
+                    const float* A_row_start = &A[(global_row_start + r) * K + global_col_start];
+                    float* dest = A_flat_workspace.data() + r * LARGE_BLOCK_COLS;
+                    std::memcpy(dest, A_row_start, LARGE_BLOCK_COLS * sizeof(float));
+                }
+
+                // Extract B block (transposed layout for fast_large_block_multiply)
+                const int B_global_row_start = k * LARGE_BLOCK_COLS;
+                const int B_global_col_start = j * LARGE_BLOCK_ROWS;
+
+                for (int r = 0; r < LARGE_BLOCK_COLS; ++r) {
+                    for (int c = 0; c < LARGE_BLOCK_ROWS; ++c) {
+                        B_flat_workspace[r * LARGE_BLOCK_ROWS + c] =
+                            B[(B_global_row_start + r) * N + (B_global_col_start + c)];
+                    }
+                }
+
+                fast_large_block_multiply(A_flat_workspace.data(),
+                                          B_flat_workspace.data(),
+                                          C_block_workspace.data());
+            }
+
+            const int result_row_start = i * LARGE_BLOCK_ROWS;
+            const int result_col_start = j * LARGE_BLOCK_ROWS;
+
+            for (int r = 0; r < LARGE_BLOCK_ROWS; ++r) {
+                const float* src = C_block_workspace.data() + r * LARGE_BLOCK_ROWS;
+                float* C_row_start = &C[(result_row_start + r) * N + result_col_start];
+
+                int simd_end = (LARGE_BLOCK_ROWS / AVX512_FLOAT_WIDTH) * AVX512_FLOAT_WIDTH;
+                for (int c = 0; c < simd_end; c += AVX512_FLOAT_WIDTH) {
+                    __m512 src_vec = _mm512_loadu_ps(&src[c]);
+                    __m512 dest_vec = _mm512_loadu_ps(&C_row_start[c]);
+                    dest_vec = _mm512_add_ps(dest_vec, src_vec);
+                    _mm512_storeu_ps(&C_row_start[c], dest_vec);
+                }
+                for (int c = simd_end; c < LARGE_BLOCK_ROWS; ++c) {
+                    C_row_start[c] += src[c];
+                }
+            }
+        });
+
+    return C;
+}
+
+bool check_avx512_support() {
+    return __builtin_cpu_supports("avx512f");
+}
+
+int main(int argc, char* argv[]) {
+    if (argc != 5) {
+        std::cerr << "用法: " << argv[0] << " <matrix_a_csv_path> <m> <n> <k>" << std::endl;
         return 1;
     }
-    std::cout << "VALIDATION PASSED" << std::endl;
+
+    const std::string matrix_a_path = argv[1];
+    int M = std::stoi(argv[2]);
+    int N = std::stoi(argv[3]);
+    int K = std::stoi(argv[4]);
+
+    if (!check_avx512_support()) {
+        std::cerr << "错误: 当前CPU不支持AVX512指令集" << std::endl;
+        return 1;
+    }
+
+    if (M % LARGE_BLOCK_ROWS != 0 || N % LARGE_BLOCK_COLS != 0 || K % LARGE_BLOCK_ROWS != 0) {
+        std::cerr << "错误: m/n/k 都必须是大块大小(" << LARGE_BLOCK_ROWS << ")的整数倍" << std::endl;
+        return 1;
+    }
+
+    try {
+        auto A = read_matrix_from_csv(matrix_a_path, M, N);
+        auto B = generate_random_matrix(N, K);
+
+        auto bench = Benchmark::run([&]() {
+            auto C = matrix_multiply(A, M, N, B, K);
+            // Prevent optimization by touching the result
+            volatile float sink = C[0];
+            (void)sink;
+        }, M, N, K, 3, 20);
+
+        std::cout << "median=" << bench.median_ms << " ms"
+                  << " min=" << bench.min_ms << " ms"
+                  << " max=" << bench.max_ms << " ms"
+                  << " gflops=" << bench.gflops << std::endl;
+
+        // Validation: compare against naive reference on a small subset
+        auto C_opt = matrix_multiply(A, M, N, B, K);
+
+        std::vector<float> C_ref(M * K, 0.0f);
+        for (int i = 0; i < M; ++i)
+            for (int k = 0; k < N; ++k)
+                for (int j = 0; j < K; ++j)
+                    C_ref[i * K + j] += A[i * N + k] * B[k * K + j];
+
+        double max_diff = 0.0;
+        int error_count = 0;
+        for (int i = 0; i < M * K; ++i) {
+            double diff = std::abs(C_opt[i] - C_ref[i]);
+            if (diff > max_diff) max_diff = diff;
+            if (diff > 1e-2) error_count++;
+        }
+
+        if (error_count > 0) {
+            std::cout << "验证失败! 共有 " << error_count << " 处误差大于1e-2。最大误差: " << max_diff << std::endl;
+            return 1;
+        } else {
+            std::cout << "验证成功! 最大误差为: " << max_diff << std::endl;
+        }
+
+    } catch (const std::exception& e) {
+        std::cerr << "错误: " << e.what() << std::endl;
+        return 1;
+    }
+
     return 0;
 }
