@@ -4,38 +4,65 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build
 
-The project is a single-file C++ application compiled by a shell script:
+Two build paths exist:
 
+**Baseline** (preserved, MKL + TBB):
 ```bash
 cd baseline
 ./compile.sh
 ```
+Prerequisites: Intel oneAPI (MKL + TBB), g++, optionally `libnuma-dev`.
 
-The script auto-detects Intel oneAPI installation paths for MKL and TBB, optionally enables NUMA support if `libnuma`/`numa.h` is present, and compiles with g++ using `-O3 -march=native -mavx512f -mavx512dq`.
+**Optimized** (OpenMP + handwritten AVX-512, no external deps):
+```bash
+cd optimized
+./compile_opt.sh
+```
+Prerequisites: g++ with AVX-512 support only.
 
-**Prerequisites:** Intel oneAPI (MKL + TBB), g++, optionally `libnuma-dev`.
+Both compile with `-O3 -march=native -mavx512f -mavx512dq`.
 
 ## Run
 
+**Baseline:**
 ```bash
 ./alphaCPU <matrix_a_csv_path> <M> <N> <K>
 ```
-
-- `A` is read from the given CSV file (`M x N`); `B` is generated randomly (`N x K`).
 - `M`, `N`, and `K` must be positive multiples of `128`.
-- AVX-512 support is required at runtime; the program exits if unavailable.
+
+**Optimized:**
+```bash
+./alphaCPU_opt <matrix_a_csv_path> <M> <N> <K>
+```
+- `N` and `K` must be multiples of the large block size (default 128).
+- `M` can be any positive integer (edge handling pads tail rows).
+- AVX-512 is required at runtime.
+- `--test-int8` runs the INT8 feasibility self-test (128x128).
 
 ## Architecture
 
-`baseline/alphaCPU.cpp` implements a single-precision matrix multiplier that replaces the standard 64 sub-block multiplications of a 128x128 block with an AlphaTensor-derived 49-multiplication formula.
+### Baseline (`baseline/alphaCPU.cpp`)
 
-Key structure:
-- **Macro blocking:** The input matrices are tiled into 128x128 large blocks, each decomposed into a 4x4 grid of 32x32 sub-blocks.
-- **Linear combinations (`U`, `V`, `W`):** Fixed 49x16 and 16x49 coefficient matrices encode the AlphaTensor decomposition. `avx512_linear_combination_stride` and `avx512_linear_combination` use AVX-512 FMA to combine sub-blocks into intermediate operands and results.
-- **Base multiplication:** Each of the 49 intermediate 32x32 products is computed via single-threaded `cblas_sgemm` (MKL). MKL multiithreading is explicitly disabled (`mkl_set_num_threads(1)`) to avoid contention with the outer parallel layer.
-- **Outer parallelism:** TBB (`tbb::parallel_for` with `blocked_range2d` and `affinity_partitioner`) parallelizes over the 128x128 output tiles.
-- **Hardware affinity:** Threads are pinned to physical cores via `pthread_setaffinity_np`, with NUMA-aware memory preference when `libnuma` is available. `CPUTopology` probes the machine topology at startup.
-- **Memory layout:** All working buffers use `tbb::cache_aligned_allocator`, and thread-local workspaces are reused across iterations to avoid allocation in the hot path. Explicit `_mm_prefetch` calls are inserted for upcoming A/B blocks.
+Single-precision matrix multiplier using the AlphaTensor-derived 49-multiplication formula for 128x128 blocks.
+
+- **Macro blocking:** 128x128 large blocks, 4x4 grid of 32x32 sub-blocks.
+- **Linear combinations (`U`, `V`, `W`):** AVX-512 FMA combines sub-blocks.
+- **Base multiplication:** `cblas_sgemm` (MKL), single-threaded per block.
+- **Outer parallelism:** TBB `parallel_for` with `blocked_range2d` and `affinity_partitioner`.
+- **Hardware affinity:** `pthread_setaffinity_np` with NUMA-aware memory.
+- **Memory layout:** `tbb::cache_aligned_allocator`, thread-local workspaces, explicit prefetch.
+
+### Optimized (`optimized/alphaCPU_opt.cpp`)
+
+Same AlphaTensor decomposition, rewritten for minimal dependencies and better performance.
+
+- **Micro-kernels:** Handwritten AVX-512 FP32 GEMM kernels (16x16, 32x32, 64x64) with broadcast-FMA.
+- **Macro blocking:** Configurable via `-DSMALL_BLOCK_ROWS={16,32,64}`. Default 32x32 (macro 128x128).
+- **Parallelism:** OpenMP `collapse(2) schedule(static)` replaces TBB + pthread affinity.
+- **Edge handling:** `multiply_m_tail` pads incomplete M rows to full block size, runs normal macro-block multiply, copies valid rows back.
+- **Dependencies:** None beyond OpenMP and libm. No MKL, TBB, or NUMA.
+- **Performance:** ~2.8x speedup vs baseline on 1024x1024x1024 (6.0 ms vs ~16.8 ms).
+- **INT8 path:** Scalar feasibility study in `micro_kernel_int8.hpp`. Decomposition is exact in int32 arithmetic.
 
 ## Remote Development Workflow
 
@@ -58,4 +85,30 @@ This uses `rsync` to push only changed files to `nv4090:~/WORK/alphacpu`. Unchan
 ```
 This compiles on the remote and executes `alphaCPU` with the given arguments.
 
-**Why not SSHFS?** SSHFS adds network latency to every file syscall, which makes C++ compilation painfully slow and risks git index corruption. `rsync` + `ssh` is faster and more reliable for this workflow.
+## Benchmark Data Recording
+
+**All future benchmark runs must be appended to `optimized/benchmark_raw_data.md`.**
+
+When running any benchmark (baseline, optimized, block sweeps, edge cases, INT8 tests, etc.), record:
+- Date, binary/script used, compile flags, and block size (if applicable)
+- Matrix dimensions (M, N, K)
+- Timing results (median, min, max ms)
+- GFLOPS
+- Validation result (max diff vs reference)
+- Any anomalies or notes
+
+Do not overwrite existing entries; append new runs to the relevant section.
+
+## Current State & Next Steps
+
+**Completed:**
+- Baseline preserved; optimized path on `main`
+- AVX-512 micro-kernels (16x16, 32x32, 64x64)
+- Block-size exploration documented
+- OpenMP parallelism, edge handling, benchmarking harness
+- INT8 feasibility: exact integer arithmetic verified, scalar-only
+
+**Pending / Next session ideas:**
+- Vectorize INT8 path with AVX-512 int8/DP instructions for performance parity
+- Explore AMX (Intel Advanced Matrix Extensions) for further speedup
+- Dynamic block-size selection at runtime based on M/N/K shape
