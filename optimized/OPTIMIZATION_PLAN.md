@@ -3,6 +3,22 @@
 Baseline: 358 GFLOPS on 1024³ (13.4% of peak 2662 GFLOPS), Xeon Platinum 8358P.
 Target: 50%+ efficiency → ~1300 GFLOPS raw → ~2170 GFLOPS effective (with 40% FLOP reduction).
 
+### Status (2026-05-09)
+
+| Item | Status |
+|------|--------|
+| 1. Fuse U/V combos with GEMM | ✓ done |
+| 2. Fuse W with GEMM output | ✓ done (merged with item 1) |
+| 3. Precompute all 49 A'_k at once | pending |
+| 4. 8-row micro-kernel unrolling | pending |
+| 5. Pack B once per K-block | ✓ done |
+| 6. Alignment + streaming stores | partially done (alignment ✓, streaming stores deferred) |
+| 7. Thread scheduling + affinity | ✓ done (`schedule(static,1)`) |
+| 8. SIMD B extraction | ✓ done |
+
+Server under high load during optimization session — benchmark numbers unreliable.
+Need quiet-server session to measure actual gains.
+
 ## Priority Stack
 
 Items ranked by (expected gain × implementation ease). Each item includes concrete implementation notes.

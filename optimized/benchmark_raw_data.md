@@ -114,3 +114,24 @@ Test: `--test-int8` mode, 128x128 random matrices in [-1, 1], scale=127.
 | Baseline (MKL+TBB, actual) | 1024x1024x1024 | ~16.8 ms | ~128 | MKL, TBB, libnuma |
 | Optimized (block=32) | 1024x1024x1024 | 6.0 ms | 358 | None |
 | Speedup | | 2.8x | 2.8x | -3 deps |
+
+---
+
+## 7. FP32 Optimization Pass (2026-05-09)
+
+Build: g++ -std=c++17 -O3 -march=native -mtune=native -mavx512f -mavx512dq -fopenmp -funroll-loops -ffast-math -I. alphaCPU_opt.cpp -o alphaCPU_opt -lgomp -lpthread -lm
+
+**Changes from previous baseline:**
+- SIMD B block extraction (was scalar double-loop)
+- Thread scheduling: `schedule(static,1)` (was `schedule(static)`)
+- Fused U/V→GEMM→W: eliminated 200KB M array, scatter M_k into C immediately after GEMM
+
+| Run | Size | median | min | max | GFLOPS | Validation (vs naive) | Notes |
+|-----|------|--------|-----|-----|--------|----------------------|-------|
+| 1 | 1024x1024x1024 | 7.84 ms | 5.95 ms | 10.80 ms | 274.0 | max_diff=0.000228 | Server under load, high variance |
+| 2 | 1024x1024x1024 | 6.59 ms | 5.19 ms | 15.89 ms | 326.1 | max_diff=0.000228 | Best run of session |
+| 3 | 1024x1024x1024 | 6.99 ms | 4.37 ms | 12.07 ms | 307.3 | max_diff=0.000228 | — |
+| 4 | 1024x1024x1024 | 6.89 ms | 4.99 ms | 10.97 ms | 311.8 | max_diff=0.000228 | — |
+| 5 | 1024x1024x1024 | 9.43 ms | 5.99 ms | 12.65 ms | 227.8 | max_diff=0.000228 | Server loaded |
+
+**Notes:** High variance (4.4–15.9 ms) due to shared server load. Best median 6.59 ms (326 GFLOPS) vs previous 6.00 ms (358 GFLOPS). Server noise exceeds signal — need quiet-server benchmark to measure actual gain from fusion + schedule changes. Validation unchanged at 0.000228.
