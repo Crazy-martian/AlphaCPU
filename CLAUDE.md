@@ -64,6 +64,50 @@ Same AlphaTensor decomposition, rewritten for minimal dependencies and better pe
 - **Performance:** ~2.8x speedup vs baseline on 1024x1024x1024 (6.0 ms vs ~16.8 ms).
 - **INT8 path:** Scalar feasibility study in `micro_kernel_int8.hpp`. Decomposition is exact in int32 arithmetic.
 
+### How the 49-Multiplication Decomposition Works
+
+The core algorithm in `fast_large_block_multiply` (both baseline and optimized) multiplies two 128×128 matrices using only 49 scalar multiplications between derived blocks, instead of the naive 64. The coefficient tables `U[49][16]`, `V[49][16]`, `W[16][49]` come from the DeepMind AlphaTensor paper (nature, 2022) and are frozen constants baked into `macro_block.hpp`.
+
+**Block structure.** A 128×128 matrix is partitioned into a 4×4 grid of 32×32 sub-blocks. For standard block matrix multiplication, computing the 16 output sub-blocks would require 4³ = 64 multiplications of 32×32 sub-blocks (each output sub-block sums across 4 products: C_{i,j} = Σ A_{i,k} × B_{k,j}).
+
+**Step 1 — Extract A and B sub-blocks (16 of each).** The 4×4 grid for A yields indices 0–15 in row-major order across rows of sub-blocks. Same for B. Each `A_blocks[i]` points into the original 128×128 A matrix at the stride offset for that sub-block position.
+
+**Step 2 — Linear combinations with U and V to form 49 derived matrices.** For each k = 0..48:
+
+```
+A'_k[32×32]  = Σ_{i=0}^{15} U[k][i] × A_subblock_i    (pointwise, with block stride)
+B'_k[32×32]  = Σ_{i=0}^{15} V[k][i] × B_subblock_i    (pointwise, with block stride)
+M_k[32×32]   = A'_k × B'_k                              (32×32×32 GEMM)
+```
+
+The U/V coefficients are small integers (overwhelmingly -2,-1,0,1,2 with rare ±3,±5). The linear combination is implemented in `avx512_linear_combination_stride`: for each of the 16 sub-blocks whose coefficient is non-zero, it does an AVX-512 broadcast-FMA across all 32×32 elements, accumulating into a workspace. When the coefficient is 0, the sub-block is skipped entirely — the U/V tables are very sparse (roughly 75–80% zeros).
+
+**Step 3 — 49 base multiplications.** Each `M_k` is a dense 32×32×32 GEMM, dispatched to the appropriate micro-kernel (`gemm_16x16x16_avx512`, `gemm_32x32x32_avx512`, or `gemm_64x64x64_avx512` depending on compile-time `SMALL_BLOCK_ROWS`). All 49 use the same kernel — the U/V combinations have already embedded the AlphaTensor-specific mixing into the input operands.
+
+**Step 4 — Output reconstruction with W.** For each output sub-block i = 0..15:
+
+```
+C_subblock_i[32×32] = Σ_{k=0}^{48} W[i][k] × M_k[32×32]    (pointwise, no stride)
+```
+
+The W coefficients are also small integers with heavy sparsity. This is `avx512_linear_combination` operating over 49 blocks. The resulting 32×32 block is then accumulated into the correct position in the 128×128 output C.
+
+**Why 49 works.** This is an instance of a bilinear rank decomposition. A naive 4×4 block multiply has rank 64 (the number of scalar products between A and B entries). The AlphaTensor search found a decomposition of rank 49 — a set of 49 triples (U[k], V[k], W[k]) such that for all A,B:
+
+```
+C_{i,j} = Σ_{r,c} A_{i,r} B_{c,j}
+         = Σ_{k=0}^{48} W[k]_{i,j} × (Σ_r U[k]_r A_{i,r}) × (Σ_c V[k]_c B_{c,j})
+```
+
+Each triple contributes one 32×32×32 GEMM. The decomposition is **exact** — there is no approximation error from the rank reduction, only the usual floating-point rounding in the linear combinations and base multiplies. This is why the INT8 path (where all operations are int32-exact) achieves `max_int32_diff = 0`.
+
+**Data flow summary:**
+```
+A[128×128] ──U[16 coeffs]──→ A'_k[32×32]  ┐
+                                            ├── GEMM ──→ M_k[32×32] ──W[49 coeffs]──→ C_subblock_i[32×32] ┐
+B[128×128] ──V[16 coeffs]──→ B'_k[32×32]  ┘      (×49)                                       (×16)          → C[128×128]
+```
+
 ## Remote Development Workflow
 
 The local WSL machine (Intel Core i7-13650HX) lacks AVX-512, so compilation and execution happen on a remote server (`nv4090`, Intel Xeon Platinum 8358P). The canonical repo stays local; the remote is treated as a build/run environment only.
@@ -102,13 +146,21 @@ Do not overwrite existing entries; append new runs to the relevant section.
 ## Current State & Next Steps
 
 **Completed:**
-- Baseline preserved; optimized path on `main`
-- AVX-512 micro-kernels (16x16, 32x32, 64x64)
-- Block-size exploration documented
+- Baseline preserved; optimized path on `main` (~2.8× vs baseline, 358 GFLOPS on 1024³)
+- AVX-512 micro-kernels (16×16, 32×32, 64×64) with broadcast-FMA
+- Block-size sweep across llama-2-7b representative shapes (16/32/64)
 - OpenMP parallelism, edge handling, benchmarking harness
-- INT8 feasibility: exact integer arithmetic verified, scalar-only
+- INT8 feasibility: exact integer arithmetic verified (`max_int32_diff=0`)
+- VNNI INT8 GEMM kernel written and verified, but AlphaTensor wrapper abandoned — intermediate quantization is fundamentally incompatible with the ill-conditioned W combination
+- 49-multiplication algorithm documented in this file
+- Model-aware block-size selection strategy designed (benchmark → analytical model → runtime dispatch)
+
+**In progress:**
+- FP32 kernel optimization to close the 13%→50%+ efficiency gap (see `optimized/OPTIMIZATION_PLAN.md`)
 
 **Pending / Next session ideas:**
-- Vectorize INT8 path with AVX-512 int8/DP instructions for performance parity
-- Explore AMX (Intel Advanced Matrix Extensions) for further speedup
+- Execute optimization plan: fuse U/V→GEMM→W (items 1-2), 8-row unrolling (item 4), pack B once (item 5)
+- Storage format for llama.cpp integration: FP16 weights (2× bandwidth savings, lossless conversion) + FP32 AlphaTensor compute
 - Dynamic block-size selection at runtime based on M/N/K shape
+- NUMA-aware allocation (deferred; current Xeon is single-socket)
+- Explore AMX (requires Sapphire Rapids or later hardware)
