@@ -135,3 +135,11 @@ Build: g++ -std=c++17 -O3 -march=native -mtune=native -mavx512f -mavx512dq -fope
 | 5 | 1024x1024x1024 | 9.43 ms | 5.99 ms | 12.65 ms | 227.8 | max_diff=0.000228 | Server loaded |
 
 **Notes:** High variance (4.4–15.9 ms) due to shared server load. Best median 6.59 ms (326 GFLOPS) vs previous 6.00 ms (358 GFLOPS). Server noise exceeds signal — need quiet-server benchmark to measure actual gain from fusion + schedule changes. Validation unchanged at 0.000228.
+
+| 6 | 1024x1024x1024 | 10.06 ms | 8.44 ms | 18.97 ms | 213.5 | max_diff=0.000228 | Server under heavy load |
+| 7 | 1024x1024x1024 | 9.47 ms | 7.57 ms | 11.94 ms | 226.7 | max_diff=0.000228 | Best run of session (2026-05-11) |
+| 8 | 1024x1024x1024 | 12.70 ms | 7.90 ms | 19.91 ms | 169.2 | max_diff=0.000228 | — |
+| 9 | 1024x1024x1024 | 11.36 ms | 8.50 ms | 15.09 ms | 189.1 | max_diff=0.000228 | — |
+| 10 | 1024x1024x1024 | 11.04 ms | 9.27 ms | 17.12 ms | 194.5 | max_diff=0.000228 | — |
+
+**Notes (2026-05-11):** Server heavily loaded — best median 9.47ms (227 GFLOPS) vs previous session's 6.59ms (326 GFLOPS). Even min values (7.57ms) are far from prior floor (4.37ms). Server noise completely dominates any code-level performance signal. Need a quiet-server window to get meaningful measurements.

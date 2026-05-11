@@ -69,60 +69,57 @@ std::vector<float> matrix_multiply(
 
     const size_t block_size = LARGE_BLOCK_ROWS * LARGE_BLOCK_COLS;
 
-    // ---- pre-pack B: extract all (k,j) sub-blocks once (sequential — ~2 MB/ms) ----
-    // B_packed[k][j] = 128x128 contiguous sub-block at K-block k, N-block j.
-    std::vector<float> B_packed(large_blocks_K * large_blocks_N * block_size);
-
-    for (int k = 0; k < large_blocks_K; ++k) {
-        for (int j = 0; j < large_blocks_N; ++j) {
-            float* dst = B_packed.data() + (k * large_blocks_N + j) * block_size;
-            const int B_row = k * LARGE_BLOCK_COLS;
-            const int B_col = j * LARGE_BLOCK_ROWS;
-            for (int r = 0; r < LARGE_BLOCK_COLS; ++r) {
-                const float* src = &B[(B_row + r) * N + B_col];
-                float* row_dst = dst + r * LARGE_BLOCK_ROWS;
-                for (int c = 0; c < LARGE_BLOCK_ROWS; c += AVX512_FLOAT_WIDTH) {
-                    _mm512_storeu_ps(&row_dst[c], _mm512_loadu_ps(&src[c]));
-                }
-            }
-        }
-    }
-
-    // ---- main multiply (B comes from pre-packed buffer) ----
     parallel_for_2d(0, large_blocks_M, 0, large_blocks_N,
         [&](int i, int j) {
             thread_local std::vector<float> A_flat_workspace(block_size);
+            thread_local std::vector<float> B_flat_workspace(block_size);
             thread_local std::vector<float> C_block_workspace(LARGE_BLOCK_ROWS * LARGE_BLOCK_ROWS);
 
             std::memset(C_block_workspace.data(), 0, LARGE_BLOCK_ROWS * LARGE_BLOCK_ROWS * sizeof(float));
 
             for (int k = 0; k < large_blocks_K; ++k) {
+                const int global_row_start = i * LARGE_BLOCK_ROWS;
+                const int global_col_start = k * LARGE_BLOCK_COLS;
+
                 // Extract A block
-                const int a_row = i * LARGE_BLOCK_ROWS;
-                const int a_col = k * LARGE_BLOCK_COLS;
                 for (int r = 0; r < LARGE_BLOCK_ROWS; ++r) {
-                    const float* src = &A[(a_row + r) * K + a_col];
-                    float* dst = A_flat_workspace.data() + r * LARGE_BLOCK_COLS;
-                    std::memcpy(dst, src, LARGE_BLOCK_COLS * sizeof(float));
+                    const float* A_row_start = &A[(global_row_start + r) * K + global_col_start];
+                    float* dest = A_flat_workspace.data() + r * LARGE_BLOCK_COLS;
+                    std::memcpy(dest, A_row_start, LARGE_BLOCK_COLS * sizeof(float));
                 }
 
-                // B block from pre-packed buffer (read-only, shared across threads)
-                const float* B_block = B_packed.data() + (k * large_blocks_N + j) * block_size;
+                // Extract B block (transposed layout for fast_large_block_multiply)
+                const int B_global_row_start = k * LARGE_BLOCK_COLS;
+                const int B_global_col_start = j * LARGE_BLOCK_ROWS;
 
-                fast_large_block_multiply(A_flat_workspace.data(), B_block,
+                for (int r = 0; r < LARGE_BLOCK_COLS; ++r) {
+                    for (int c = 0; c < LARGE_BLOCK_ROWS; ++c) {
+                        B_flat_workspace[r * LARGE_BLOCK_ROWS + c] =
+                            B[(B_global_row_start + r) * N + (B_global_col_start + c)];
+                    }
+                }
+
+                fast_large_block_multiply(A_flat_workspace.data(),
+                                          B_flat_workspace.data(),
                                           C_block_workspace.data());
             }
 
-            // Scatter C_block into output
-            const int c_row = i * LARGE_BLOCK_ROWS;
-            const int c_col = j * LARGE_BLOCK_ROWS;
+            const int result_row_start = i * LARGE_BLOCK_ROWS;
+            const int result_col_start = j * LARGE_BLOCK_ROWS;
+
             for (int r = 0; r < LARGE_BLOCK_ROWS; ++r) {
                 const float* src = C_block_workspace.data() + r * LARGE_BLOCK_ROWS;
-                float* dst = &C[(c_row + r) * N + c_col];
-                for (int c = 0; c < LARGE_BLOCK_ROWS; c += AVX512_FLOAT_WIDTH) {
-                    __m512 sv = _mm512_loadu_ps(&src[c]);
-                    __m512 dv = _mm512_loadu_ps(&dst[c]);
-                    _mm512_storeu_ps(&dst[c], _mm512_add_ps(dv, sv));
+                float* C_row_start = &C[(result_row_start + r) * N + result_col_start];
+
+                int simd_end = (LARGE_BLOCK_ROWS / AVX512_FLOAT_WIDTH) * AVX512_FLOAT_WIDTH;
+                for (int c = 0; c < simd_end; c += AVX512_FLOAT_WIDTH) {
+                    __m512 src_vec = _mm512_loadu_ps(&src[c]);
+                    __m512 dest_vec = _mm512_loadu_ps(&C_row_start[c]);
+                    dest_vec = _mm512_add_ps(dest_vec, src_vec);
+                    _mm512_storeu_ps(&C_row_start[c], dest_vec);
+                }
+                for (int c = simd_end; c < LARGE_BLOCK_ROWS; ++c) {
+                    C_row_start[c] += src[c];
                 }
             }
         });

@@ -245,9 +245,7 @@ inline void avx512_linear_combination(const float* blocks[], const float* coeffs
     }
 }
 
-// Core algorithm: AlphaTensor 49-multiplication decomposition for 128x128 blocks.
-// U/V→GEMM→W are fused: each M_k is computed, then immediately scattered into C
-// via the W coefficients — eliminating the 200KB intermediate M array.
+// Core algorithm: AlphaTensor 49-multiplication decomposition for 128x128 blocks
 inline void fast_large_block_multiply(const float* A, const float* B, float* C) {
     std::vector<const float*> A_blocks(16);
     std::vector<const float*> B_blocks(16);
@@ -268,40 +266,60 @@ inline void fast_large_block_multiply(const float* A, const float* B, float* C) 
         }
     }
 
-    alignas(64) thread_local float A_ws  [SMALL_BLOCK_ROWS * SMALL_BLOCK_COLS];
-    alignas(64) thread_local float B_ws  [SMALL_BLOCK_COLS * SMALL_BLOCK_ROWS];
-    alignas(64) thread_local float M_ws  [SMALL_BLOCK_ROWS * SMALL_BLOCK_ROWS];
-    constexpr int SB = SMALL_BLOCK_ROWS;
+    std::vector<float> M(49 * SMALL_BLOCK_ROWS * SMALL_BLOCK_ROWS, 0.0f);
+
+    thread_local std::vector<float> A_linear_workspace(SMALL_BLOCK_ROWS * SMALL_BLOCK_COLS);
+    thread_local std::vector<float> B_linear_workspace(SMALL_BLOCK_COLS * SMALL_BLOCK_ROWS);
+    float* M_data = M.data();
+    const size_t M_block_size = SMALL_BLOCK_ROWS * SMALL_BLOCK_ROWS;
 
     for (int k = 0; k < 49; ++k) {
-        // U, V linear combinations → derived 32×32 matrices
-        avx512_linear_combination_stride(A_blocks.data(), U[k], A_ws,
-                                         SB, SB, LARGE_BLOCK_COLS);
-        avx512_linear_combination_stride(B_blocks.data(), V[k], B_ws,
-                                         SB, SB, LARGE_BLOCK_ROWS);
+        avx512_linear_combination_stride(A_blocks.data(), U[k], A_linear_workspace.data(),
+                                         SMALL_BLOCK_ROWS, SMALL_BLOCK_COLS, LARGE_BLOCK_COLS);
 
-        // Base GEMM: M_k = A'_k × B'_k
-        GEMM_KERNEL(A_ws, SB, B_ws, SB, M_ws, SB, false);
+        avx512_linear_combination_stride(B_blocks.data(), V[k], B_linear_workspace.data(),
+                                         SMALL_BLOCK_COLS, SMALL_BLOCK_ROWS, LARGE_BLOCK_ROWS);
 
-        // Fused W-scatter: for each output sub-block i with W[i][k] != 0,
-        // C_subblock_i += W[i][k] * M_k  (pointwise broadcast-FMA)
-        for (int i = 0; i < 16; ++i) {
-            float coeff = W[i][k];
-            if (std::abs(coeff) < 1e-7f) continue;
+        float* M_k = M_data + k * M_block_size;
 
-            int dest_row = (i >> 2) * SB;
-            int dest_col = (i & 3) * SB;
-            float* C_dest = C + dest_row * LARGE_BLOCK_ROWS + dest_col;
+        GEMM_KERNEL(
+            A_linear_workspace.data(), SMALL_BLOCK_COLS,
+            B_linear_workspace.data(), SMALL_BLOCK_ROWS,
+            M_k, SMALL_BLOCK_ROWS,
+            false);
+    }
 
-            __m512 coeff_vec = _mm512_set1_ps(coeff);
-            for (int r = 0; r < SB; ++r) {
-                const float* src = M_ws + r * SB;
-                float* dst = C_dest + r * LARGE_BLOCK_ROWS;
-                for (int c = 0; c < SB; c += AVX512_FLOAT_WIDTH) {
-                    __m512 sv = _mm512_loadu_ps(&src[c]);
-                    __m512 dv = _mm512_loadu_ps(&dst[c]);
-                    _mm512_storeu_ps(&dst[c], _mm512_fmadd_ps(coeff_vec, sv, dv));
-                }
+    thread_local std::vector<float> C_block_workspace(SMALL_BLOCK_ROWS * SMALL_BLOCK_ROWS);
+
+    std::vector<const float*> M_ptrs(49);
+    float* M_base = M.data();
+    for (int k = 0; k < 49; ++k) {
+        M_ptrs[k] = M_base + k * M_block_size;
+    }
+
+    for (int i = 0; i < 16; ++i) {
+        avx512_linear_combination(M_ptrs.data(), W[i], C_block_workspace.data(),
+                                 49, static_cast<int>(M_block_size));
+
+        const int block_row = i >> 2;
+        const int block_col = i & 3;
+        const int dest_row_start = block_row * SMALL_BLOCK_ROWS;
+        const int dest_col_start = block_col * SMALL_BLOCK_ROWS;
+
+        const float* src_base = C_block_workspace.data();
+        float* C_base = C + dest_row_start * LARGE_BLOCK_ROWS + dest_col_start;
+
+        for (int r = 0; r < SMALL_BLOCK_ROWS; ++r) {
+            const float* src_ptr = src_base + r * SMALL_BLOCK_ROWS;
+            float* dest_ptr = C_base + r * LARGE_BLOCK_ROWS;
+
+            constexpr int simd_ops = SMALL_BLOCK_ROWS / AVX512_FLOAT_WIDTH;
+            for (int v = 0; v < simd_ops; ++v) {
+                int c = v * AVX512_FLOAT_WIDTH;
+                __m512 dest_vec = _mm512_loadu_ps(&dest_ptr[c]);
+                __m512 src_vec = _mm512_loadu_ps(&src_ptr[c]);
+                dest_vec = _mm512_add_ps(dest_vec, src_vec);
+                _mm512_storeu_ps(&dest_ptr[c], dest_vec);
             }
         }
     }
