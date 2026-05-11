@@ -19,14 +19,29 @@ const int LARGE_BLOCK_ROWS = SMALL_BLOCK_ROWS * LARGE_BLOCK_FACTOR;
 const int LARGE_BLOCK_COLS = SMALL_BLOCK_COLS * LARGE_BLOCK_FACTOR;
 
 // Dispatch to the correct micro-kernel based on compile-time block size
-#if SMALL_BLOCK_ROWS == 16
-    #define GEMM_KERNEL gemm_16x16x16_avx512
-#elif SMALL_BLOCK_ROWS == 32
-    #define GEMM_KERNEL gemm_32x32x32_avx512_8row
-#elif SMALL_BLOCK_ROWS == 64
-    #define GEMM_KERNEL gemm_64x64x64_avx512_4row
+#ifdef USE_BF16_GEMM
+    #if SMALL_BLOCK_ROWS == 32
+        #define GEMM_KERNEL gemm_32x32x32_avx512_bf16_8row
+        #define GEMM_USE_BF16 1
+    #elif SMALL_BLOCK_ROWS == 64
+        // BF16 64² kernel not implemented yet, fall back to FP32
+        #define GEMM_KERNEL gemm_64x64x64_avx512_4row
+        #define GEMM_USE_BF16 0
+    #else
+        #define GEMM_KERNEL gemm_16x16x16_avx512
+        #define GEMM_USE_BF16 0
+    #endif
 #else
-    #error "Unsupported SMALL_BLOCK_ROWS value. Must be 16, 32, or 64."
+    #if SMALL_BLOCK_ROWS == 16
+        #define GEMM_KERNEL gemm_16x16x16_avx512
+    #elif SMALL_BLOCK_ROWS == 32
+        #define GEMM_KERNEL gemm_32x32x32_avx512_8row
+    #elif SMALL_BLOCK_ROWS == 64
+        #define GEMM_KERNEL gemm_64x64x64_avx512_4row
+    #else
+        #error "Unsupported SMALL_BLOCK_ROWS value. Must be 16, 32, or 64."
+    #endif
+    #define GEMM_USE_BF16 0
 #endif
 
 // AlphaTensor 4x4 block matrix fast multiplication coefficient tables
@@ -271,17 +286,30 @@ inline void fast_large_block_multiply(const float* A, const float* B, float* C) 
     alignas(64) thread_local float A_ws  [SMALL_BLOCK_ROWS * SMALL_BLOCK_COLS];
     alignas(64) thread_local float B_ws  [SMALL_BLOCK_COLS * SMALL_BLOCK_ROWS];
     alignas(64) thread_local float M_ws  [SMALL_BLOCK_ROWS * SMALL_BLOCK_ROWS];
+#if GEMM_USE_BF16
+    // BF16 packed buffers: half the size of FP32 originals
+    alignas(64) thread_local uint32_t A_bf16[SMALL_BLOCK_ROWS * SMALL_BLOCK_COLS / 2];
+    alignas(64) thread_local uint32_t B_bf16[SMALL_BLOCK_COLS * SMALL_BLOCK_ROWS / 2];
+#endif
     constexpr int SB = SMALL_BLOCK_ROWS;
 
     for (int k = 0; k < 49; ++k) {
-        // U, V linear combinations → derived 32×32 matrices
+        // U, V linear combinations → derived 32×32 matrices (FP32)
         avx512_linear_combination_stride(A_blocks.data(), U[k], A_ws,
                                          SB, SB, LARGE_BLOCK_COLS);
         avx512_linear_combination_stride(B_blocks.data(), V[k], B_ws,
                                          SB, SB, LARGE_BLOCK_ROWS);
 
+#if GEMM_USE_BF16
+        // Convert FP32 → paired BF16 (contiguous, fast)
+        pack_A_fp32_to_bf16(A_ws, A_bf16, SB, SB, SB);
+        pack_B_fp32_to_bf16(B_ws, B_bf16, SB, SB, SB);
+        // BF16 GEMM (A_bf16 and B_bf16 are void*, no lda/ldb needed)
+        gemm_32x32x32_avx512_bf16_8row(A_bf16, B_bf16, M_ws, SB, false);
+#else
         // Base GEMM: M_k = A'_k × B'_k
         GEMM_KERNEL(A_ws, SB, B_ws, SB, M_ws, SB, false);
+#endif
 
         // Fused W-scatter: for each output sub-block i with W[i][k] != 0,
         // C_subblock_i += W[i][k] * M_k  (pointwise broadcast-FMA)

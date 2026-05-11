@@ -12,12 +12,26 @@ Target: 50%+ efficiency → ~1300 GFLOPS raw → ~2170 GFLOPS effective (with 40
 | 3. Precompute all 49 A'_k at once | tried — no gain (reverted) |
 | 4. 8-row micro-kernel unrolling | ✓ done (modest gain, ~7% min) |
 | 5. Pack B once per K-block | ✓ done |
-| 6. Alignment + streaming stores | partially done (alignment ✓, streaming stores deferred) |
+| 6. Alignment + streaming stores | alignment ✓, streaming stores N/A (C must stay in cache for W-scatter) |
 | 7. Thread scheduling + affinity | ✓ done (`schedule(static,1)`) |
 | 8. SIMD B extraction | ✓ done |
 
 Server under high load during optimization session — benchmark numbers unreliable.
 Need quiet-server session to measure actual gains.
+
+### Updates (2026-05-11)
+
+| Change | Result |
+|--------|--------|
+| Item 4: 8-row unrolling | ~7% min improvement (kept) |
+| Item 3: Precompute 49 A' | No gain (reverted) — A/B blocks fit in L2 |
+| BF16 GEMM kernel | Written but CPU lacks avx512_bf16 flag — disabled |
+| Streaming stores | Not applicable — C stays in cache for W-scatter |
+
+**Assessment:** The low-hanging fruit is picked (fusion, pack B, SIMD B extraction, schedule).
+Further FP32 micro-optimizations likely capped at 10-20%. The 49 × 32³ GEMM structure
+is the fundamental constraint — small GEMMs can't amortize overhead like one large GEMM.
+Best measured min: 4.37ms (~491 GFLOPS).
 
 ## Priority Stack
 
