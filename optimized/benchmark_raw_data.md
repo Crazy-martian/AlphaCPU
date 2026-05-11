@@ -181,3 +181,21 @@ Benchmark: 5 warmup + 50 timed iterations.
 | 4-row (old) run 2 | 9.49 ms | 7.53 ms | 16.64 ms | 226.3 | max_diff=0.000228 |
 
 **Notes:** 8-row kernel shows ~7% min improvement at best (7.03 vs 7.53ms). Gain is much smaller than the 1.2-1.5× plan estimate — the GEMM micro-kernel is not the bottleneck. The 49 U/V sweeps dominate runtime. Kept 8-row kernel (validation passes, no regression). Moving to item 3 (precompute 49 A'_k) for real gains.
+
+---
+
+## 10. Item 3: Precompute All 49 A'_k at Once (2026-05-11)
+
+Build: block=32, 8-row kernel. Precompute A' and B' with i-first iteration (each sub-block loaded once).
+400KB thread-local storage for A_prime + B_prime.
+
+| Run | median | min | max | GFLOPS | Validation | Notes |
+|-----|--------|-----|-----|--------|------------|-------|
+| 1 | 10.17 ms | 8.04 ms | 18.23 ms | 211.2 | max_diff=0.000228 | — |
+| 2 | 10.06 ms | 7.96 ms | 17.76 ms | 213.5 | max_diff=0.000228 | — |
+| 3 | 10.92 ms | 6.90 ms | 15.57 ms | 196.6 | max_diff=0.000228 | Best min |
+| 4 | 9.82 ms | 7.05 ms | 14.51 ms | 218.6 | max_diff=0.000228 | — |
+
+**Notes:** No clear gain vs fused approach (best min 6.90ms vs 6.92ms for fused). A/B blocks (64KB) already fit in L2, so scanning them 49 times is cheap. The 400KB precompute buffer introduces its own cost. Reverted — fused approach is simpler and equally fast.
+
+**Takeaway:** The U/V combination overhead (~26% of time) is not the bottleneck it appeared to be. The GEMM kernel (~60% of time) is the real constraint, and 49 × 32³ small GEMMs have inherent inefficiency vs one large one.
