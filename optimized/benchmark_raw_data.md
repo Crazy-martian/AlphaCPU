@@ -162,3 +162,22 @@ Tag: `optimized-baseline`.
 | 5 | 1024x1024x1024 | 8.41 ms | 6.00 ms | 14.94 ms | 255.3 | max_diff=0.000227 | Best run |
 
 **Notes:** Best median 8.41ms (255 GFLOPS), best min 5.48ms (~392 GFLOPS). Min values are consistent with historical 6.0ms baseline — the median gap is server contention. Validation unchanged at 0.000227.
+
+---
+
+## 9. Item 4: 8-Row Micro-Kernel Unrolling (2026-05-11)
+
+Build: block=32, 8-row 32² kernel (16 accumulators) + 4-row 64² kernel (16 accumulators).
+Benchmark: 5 warmup + 50 timed iterations.
+
+### 32² kernel A/B comparison
+
+| Kernel | median | min | max | GFLOPS | Validation |
+|--------|--------|-----|-----|--------|------------|
+| 4-row (old) | 9.92 ms | 7.46 ms | 17.00 ms | 216.5 | max_diff=0.000228 |
+| 8-row (new) run 1 | 11.50 ms | 8.95 ms | 19.09 ms | 186.7 | max_diff=0.000228 |
+| 8-row (new) run 2 | 10.10 ms | 6.92 ms | 12.06 ms | 212.6 | max_diff=0.000228 |
+| 8-row (new) run 3 | 9.48 ms | 7.03 ms | 15.89 ms | 226.5 | max_diff=0.000228 |
+| 4-row (old) run 2 | 9.49 ms | 7.53 ms | 16.64 ms | 226.3 | max_diff=0.000228 |
+
+**Notes:** 8-row kernel shows ~7% min improvement at best (7.03 vs 7.53ms). Gain is much smaller than the 1.2-1.5× plan estimate — the GEMM micro-kernel is not the bottleneck. The 49 U/V sweeps dominate runtime. Kept 8-row kernel (validation passes, no regression). Moving to item 3 (precompute 49 A'_k) for real gains.

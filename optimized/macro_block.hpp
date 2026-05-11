@@ -22,9 +22,9 @@ const int LARGE_BLOCK_COLS = SMALL_BLOCK_COLS * LARGE_BLOCK_FACTOR;
 #if SMALL_BLOCK_ROWS == 16
     #define GEMM_KERNEL gemm_16x16x16_avx512
 #elif SMALL_BLOCK_ROWS == 32
-    #define GEMM_KERNEL gemm_32x32x32_avx512
+    #define GEMM_KERNEL gemm_32x32x32_avx512_8row
 #elif SMALL_BLOCK_ROWS == 64
-    #define GEMM_KERNEL gemm_64x64x64_avx512
+    #define GEMM_KERNEL gemm_64x64x64_avx512_4row
 #else
     #error "Unsupported SMALL_BLOCK_ROWS value. Must be 16, 32, or 64."
 #endif

@@ -235,7 +235,7 @@ int main(int argc, char* argv[]) {
             // Prevent optimization by touching the result
             volatile float sink = C[0];
             (void)sink;
-        }, M, N, K, 3, 20);
+        }, M, N, K, 5, 50);
 
         std::cout << "median=" << bench.median_ms << " ms"
                   << " min=" << bench.min_ms << " ms"

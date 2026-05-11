@@ -10,7 +10,7 @@ Target: 50%+ efficiency → ~1300 GFLOPS raw → ~2170 GFLOPS effective (with 40
 | 1. Fuse U/V combos with GEMM | ✓ done |
 | 2. Fuse W with GEMM output | ✓ done (merged with item 1) |
 | 3. Precompute all 49 A'_k at once | pending |
-| 4. 8-row micro-kernel unrolling | pending |
+| 4. 8-row micro-kernel unrolling | ✓ done (modest gain, ~7% min) |
 | 5. Pack B once per K-block | ✓ done |
 | 6. Alignment + streaming stores | partially done (alignment ✓, streaming stores deferred) |
 | 7. Thread scheduling + affinity | ✓ done (`schedule(static,1)`) |
