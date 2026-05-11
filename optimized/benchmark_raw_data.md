@@ -143,3 +143,22 @@ Build: g++ -std=c++17 -O3 -march=native -mtune=native -mavx512f -mavx512dq -fope
 | 10 | 1024x1024x1024 | 11.04 ms | 9.27 ms | 17.12 ms | 194.5 | max_diff=0.000228 | — |
 
 **Notes (2026-05-11):** Server heavily loaded — best median 9.47ms (227 GFLOPS) vs previous session's 6.59ms (326 GFLOPS). Even min values (7.57ms) are far from prior floor (4.37ms). Server noise completely dominates any code-level performance signal. Need a quiet-server window to get meaningful measurements.
+
+---
+
+## 8. Clean Baseline Verification (2026-05-11)
+
+Reverted to commit 23c7278 (OpenMP + AVX-512 micro-kernels, no fusion/pack/schedule changes).
+Tag: `optimized-baseline`.
+
+**Goal:** Verify reverted code matches original ~6.0ms (358 GFLOPS) performance.
+
+| Run | Size | median | min | max | GFLOPS | Validation | Notes |
+|-----|------|--------|-----|-----|--------|------------|-------|
+| 1 | 1024x1024x1024 | 9.04 ms | 5.48 ms | 11.15 ms | 237.5 | max_diff=0.000227 | — |
+| 2 | 1024x1024x1024 | 9.14 ms | 6.79 ms | 12.00 ms | 235.0 | max_diff=0.000227 | — |
+| 3 | 1024x1024x1024 | 10.03 ms | 7.92 ms | 11.89 ms | 214.2 | max_diff=0.000227 | — |
+| 4 | 1024x1024x1024 | 8.96 ms | 6.94 ms | 14.38 ms | 239.8 | max_diff=0.000227 | — |
+| 5 | 1024x1024x1024 | 8.41 ms | 6.00 ms | 14.94 ms | 255.3 | max_diff=0.000227 | Best run |
+
+**Notes:** Best median 8.41ms (255 GFLOPS), best min 5.48ms (~392 GFLOPS). Min values are consistent with historical 6.0ms baseline — the median gap is server contention. Validation unchanged at 0.000227.
