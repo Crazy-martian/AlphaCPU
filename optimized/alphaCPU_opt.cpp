@@ -69,29 +69,11 @@ std::vector<float> matrix_multiply(
 
     const size_t block_size = LARGE_BLOCK_ROWS * LARGE_BLOCK_COLS;
 
-    // ---- pre-pack B: extract all (k,j) sub-blocks once (sequential — ~2 MB/ms) ----
-    // B_packed[k][j] = 128x128 contiguous sub-block at K-block k, N-block j.
-    std::vector<float> B_packed(large_blocks_K * large_blocks_N * block_size);
-
-    for (int k = 0; k < large_blocks_K; ++k) {
-        for (int j = 0; j < large_blocks_N; ++j) {
-            float* dst = B_packed.data() + (k * large_blocks_N + j) * block_size;
-            const int B_row = k * LARGE_BLOCK_COLS;
-            const int B_col = j * LARGE_BLOCK_ROWS;
-            for (int r = 0; r < LARGE_BLOCK_COLS; ++r) {
-                const float* src = &B[(B_row + r) * N + B_col];
-                float* row_dst = dst + r * LARGE_BLOCK_ROWS;
-                for (int c = 0; c < LARGE_BLOCK_ROWS; c += AVX512_FLOAT_WIDTH) {
-                    _mm512_storeu_ps(&row_dst[c], _mm512_loadu_ps(&src[c]));
-                }
-            }
-        }
-    }
-
-    // ---- main multiply (B comes from pre-packed buffer) ----
+    // ---- main multiply ----
     parallel_for_2d(0, large_blocks_M, 0, large_blocks_N,
         [&](int i, int j) {
             thread_local std::vector<float> A_flat_workspace(block_size);
+            thread_local std::vector<float> B_flat_workspace(block_size);
             thread_local std::vector<float> C_block_workspace(LARGE_BLOCK_ROWS * LARGE_BLOCK_ROWS);
 
             std::memset(C_block_workspace.data(), 0, LARGE_BLOCK_ROWS * LARGE_BLOCK_ROWS * sizeof(float));
@@ -106,10 +88,16 @@ std::vector<float> matrix_multiply(
                     std::memcpy(dst, src, LARGE_BLOCK_COLS * sizeof(float));
                 }
 
-                // B block from pre-packed buffer (read-only, shared across threads)
-                const float* B_block = B_packed.data() + (k * large_blocks_N + j) * block_size;
+                // Extract B block
+                const int B_row = k * LARGE_BLOCK_COLS;
+                const int B_col = j * LARGE_BLOCK_ROWS;
+                for (int r = 0; r < LARGE_BLOCK_COLS; ++r) {
+                    const float* src = &B[(B_row + r) * N + B_col];
+                    float* dst = B_flat_workspace.data() + r * LARGE_BLOCK_ROWS;
+                    std::memcpy(dst, src, LARGE_BLOCK_ROWS * sizeof(float));
+                }
 
-                fast_large_block_multiply(A_flat_workspace.data(), B_block,
+                fast_large_block_multiply(A_flat_workspace.data(), B_flat_workspace.data(),
                                           C_block_workspace.data());
             }
 
