@@ -164,3 +164,71 @@ Do not overwrite existing entries; append new runs to the relevant section.
 - Dynamic block-size selection at runtime based on M/N/K shape
 - NUMA-aware allocation (deferred; current Xeon is single-socket)
 - Explore AMX (requires Sapphire Rapids or later hardware)
+
+## llama.cpp Integration
+
+The AlphaCPU GEMM kernels are integrated into llama.cpp as a fast-path injection into `ggml_compute_forward_mul_mat`. Not a separate backend — reuses llama.cpp's thread pool, graph scheduling, and F16 type system.
+
+### Server layout
+
+llama.cpp lives at `~/WORK/llama.cpp/` on nv4090 (same server as AlphaCPU dev). Key paths:
+
+```
+~/WORK/llama.cpp/
+  ggml/src/ggml-cpu/alphacpu/
+    alphacpu_kernels.hpp       # Micro-kernels + U/V/W tables + fast_large_block_multiply
+    alphacpu_mul_mat.cpp       # Shape check, B pre-packing, thread-pool dispatch, edge handling
+  ggml/src/ggml-cpu/ggml-cpu.c # Modified: #if GGML_USE_ALPHACPU fast path at line 1269
+```
+
+The canonical source for these integration files is `llama.cpp-integration/` in the AlphaCPU repo. Both files are copied verbatim into the llama.cpp tree (not symlinked).
+
+### Building
+
+llama.cpp uses CMake. Two build directories exist on nv4090:
+
+```bash
+# Stock llama.cpp (baseline, no AlphaCPU)
+ssh nv4090 "cd ~/WORK/llama.cpp && cmake -B build_baseline \
+  -DGGML_ALPHACPU=OFF -DGGML_CUDA=OFF -DGGML_AVX512=ON \
+  -DGGML_ACCELERATE=ON -DCMAKE_BUILD_TYPE=Release"
+
+# AlphaCPU-integrated
+ssh nv4090 "cd ~/WORK/llama.cpp && cmake -B build_alphacpu \
+  -DGGML_ALPHACPU=ON -DGGML_CUDA=OFF -DGGML_AVX512=ON \
+  -DGGML_ACCELERATE=ON -DCMAKE_BUILD_TYPE=Release"
+```
+
+Build just the benchmark tool: `cmake --build <build_dir> -j$(nproc) --target llama-bench`
+
+**Verification:** `nm -D build_alphacpu/bin/libggml-cpu.so | grep alphacpu` should show `alphacpu_can_handle` and `alphacpu_mul_mat_fast_path`. These must be absent from baseline.
+
+### Available model
+
+`/data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf` (12.55 GiB, LLaMA-2 7B FP16). Only attention projections (N=4096, K=4096) are 128-aligned and use the AlphaCPU fast path. FFN layers (11008) fall back to the default vec-dot path.
+
+### Running e2e benchmarks
+
+```bash
+# Baseline (stock llama.cpp)
+ssh nv4090 "cd ~/WORK/llama.cpp && LD_LIBRARY_PATH=build_baseline/bin \
+  ./build_baseline/bin/llama-bench \
+  -m /data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf \
+  -p 512 -n 1 -t 32 -r 3 --no-warmup -o md"
+
+# AlphaCPU
+ssh nv4090 "cd ~/WORK/llama.cpp && LD_LIBRARY_PATH=build_alphacpu/bin \
+  ./build_alphacpu/bin/llama-bench \
+  -m /data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf \
+  -p 512 -n 1 -t 32 -r 3 --no-warmup -o md"
+```
+
+### Known issues (2026-05-25)
+
+**Critical: Single-entry B_packed cache kills performance.** `alphacpu_mul_mat.cpp` uses a single global `g_B_cache` entry keyed by `src0->data` pointer. A 7B model has 32 layers × 4 attention weight matrices = 128 unique weight tensors. Every `mul_mat` call causes a cache miss → `free()` + `aligned_alloc(64MB)` + F16→F32 repack, serialized on thread 0 while all other threads wait at the barrier. Per forward pass: 128 × 64MB = 8GB of alloc/free traffic.
+
+**Current e2e results (vs stock):** 9-10× slower for prompt processing, 178× slower for token generation (0.03 t/s vs 5.35 t/s). Detailed benchmarks in `optimized/benchmark_raw_data.md` section 14.
+
+**Fix needed:** Replace the single-entry cache with a multi-entry cache (e.g., `std::unordered_map<const void*, B_packed_cache_entry>` or a small LRU). Each weight matrix should be packed once and reused across all forward passes. Additionally, the token-generation path (M < 128) needs a thin-M fast path that avoids full 128×128 GEMMs.
+
+**Standalone kernels are fine:** The standalone optimized binary (`optimized/alphaCPU_opt`) is 1.5-3.0× faster than MKL baseline for square matrices up to 2048³. The regression is purely in the llama.cpp glue layer (cache + packing), not in the GEMM kernels themselves.

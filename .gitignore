@@ -3,3 +3,4 @@ optimized/alphaCPU_opt
 optimized/alphaCPU_opt_*
 optimized/bench_A_*.csv
 optimized/benchmark_comprehensive.csv
+baseline/matrix_e2e_*.csv
