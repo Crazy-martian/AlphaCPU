@@ -143,92 +143,48 @@ When running any benchmark (baseline, optimized, block sweeps, edge cases, INT8 
 
 Do not overwrite existing entries; append new runs to the relevant section.
 
-## Current State & Next Steps
+## Current State & Key Findings
 
-**Completed:**
-- Baseline preserved; optimized path on `main` (~2.8× vs baseline, 358 GFLOPS on 1024³)
-- AVX-512 micro-kernels (16×16, 32×32, 64×64) with broadcast-FMA
-- Block-size sweep across llama-2-7b representative shapes (16/32/64)
-- OpenMP parallelism, edge handling, benchmarking harness
-- INT8 feasibility: exact integer arithmetic verified (`max_int32_diff=0`)
-- VNNI INT8 GEMM kernel written and verified, but AlphaTensor wrapper abandoned — intermediate quantization is fundamentally incompatible with the ill-conditioned W combination
-- 49-multiplication algorithm documented in this file
-- Model-aware block-size selection strategy designed (benchmark → analytical model → runtime dispatch)
+**All optimization items (1-8) from `optimized/OPTIMIZATION_PLAN.md` are implemented in the standalone code.** The fused U/V→GEMM→W pipeline, 8-row micro-kernel, SIMD B extraction, and tuned thread scheduling are all active.
 
-**In progress:**
-- FP32 kernel optimization to close the 13%→50%+ efficiency gap (see `optimized/OPTIMIZATION_PLAN.md`)
+**llama.cpp integration is functional and covers 100% of model GEMMs** (both attention and FFN layers). On-the-fly F16→F32 B extraction (no packing, no cache). E2E performance: 0.57-0.94× of stock llama.cpp, varying by prompt size and server load.
 
-**Pending / Next session ideas:**
-- Execute optimization plan: fuse U/V→GEMM→W (items 1-2), 8-row unrolling (item 4), pack B once (item 5)
-- Storage format for llama.cpp integration: FP16 weights (2× bandwidth savings, lossless conversion) + FP32 AlphaTensor compute
-- Dynamic block-size selection at runtime based on M/N/K shape
-- NUMA-aware allocation (deferred; current Xeon is single-socket)
-- Explore AMX (requires Sapphire Rapids or later hardware)
+**The 49-multiplication is memory-bandwidth-bound at LLM scale.** The U/V linear combinations read each A/B block 49 times → 14× more memory traffic than standard GEMM. This is fundamental to the algorithm; no micro-optimization fixes it. The 49-multiplication wins at small sizes (512³–2048³, where blocks fit in L3 cache) but loses at LLM scale.
+
+**Detailed findings and experiment logs:** See `docs/findings/` directory.
 
 ## llama.cpp Integration
 
-The AlphaCPU GEMM kernels are integrated into llama.cpp as a fast-path injection into `ggml_compute_forward_mul_mat`. Not a separate backend — reuses llama.cpp's thread pool, graph scheduling, and F16 type system.
+**Canonical source:** `llama.cpp-integration/` (deployed to `~/WORK/llama.cpp/ggml/src/ggml-cpu/alphacpu/` on nv4090)
 
-### Server layout
-
-llama.cpp lives at `~/WORK/llama.cpp/` on nv4090 (same server as AlphaCPU dev). Key paths:
-
-```
-~/WORK/llama.cpp/
-  ggml/src/ggml-cpu/alphacpu/
-    alphacpu_kernels.hpp       # Micro-kernels + U/V/W tables + fast_large_block_multiply
-    alphacpu_mul_mat.cpp       # Shape check, B pre-packing, thread-pool dispatch, edge handling
-  ggml/src/ggml-cpu/ggml-cpu.c # Modified: #if GGML_USE_ALPHACPU fast path at line 1269
-```
-
-The canonical source for these integration files is `llama.cpp-integration/` in the AlphaCPU repo. Both files are copied verbatim into the llama.cpp tree (not symlinked).
-
-### Building
-
-llama.cpp uses CMake. Two build directories exist on nv4090:
-
+**Build (on nv4090):**
 ```bash
-# Stock llama.cpp (baseline, no AlphaCPU)
-ssh nv4090 "cd ~/WORK/llama.cpp && cmake -B build_baseline \
-  -DGGML_ALPHACPU=OFF -DGGML_CUDA=OFF -DGGML_AVX512=ON \
-  -DGGML_ACCELERATE=ON -DCMAKE_BUILD_TYPE=Release"
-
-# AlphaCPU-integrated
-ssh nv4090 "cd ~/WORK/llama.cpp && cmake -B build_alphacpu \
-  -DGGML_ALPHACPU=ON -DGGML_CUDA=OFF -DGGML_AVX512=ON \
-  -DGGML_ACCELERATE=ON -DCMAKE_BUILD_TYPE=Release"
-```
-
-Build just the benchmark tool: `cmake --build <build_dir> -j$(nproc) --target llama-bench`
-
-**Verification:** `nm -D build_alphacpu/bin/libggml-cpu.so | grep alphacpu` should show `alphacpu_can_handle` and `alphacpu_mul_mat_fast_path`. These must be absent from baseline.
-
-### Available model
-
-`/data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf` (12.55 GiB, LLaMA-2 7B FP16). Only attention projections (N=4096, K=4096) are 128-aligned and use the AlphaCPU fast path. FFN layers (11008) fall back to the default vec-dot path.
-
-### Running e2e benchmarks
-
-```bash
-# Baseline (stock llama.cpp)
-ssh nv4090 "cd ~/WORK/llama.cpp && LD_LIBRARY_PATH=build_baseline/bin \
-  ./build_baseline/bin/llama-bench \
-  -m /data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf \
-  -p 512 -n 1 -t 32 -r 3 --no-warmup -o md"
-
+# Stock (baseline)
+ssh nv4090 "cd ~/WORK/llama.cpp && cmake -B build_baseline -DGGML_ALPHACPU=OFF -DGGML_CUDA=OFF -DGGML_AVX512=ON -DGGML_ACCELERATE=ON -DCMAKE_BUILD_TYPE=Release"
 # AlphaCPU
-ssh nv4090 "cd ~/WORK/llama.cpp && LD_LIBRARY_PATH=build_alphacpu/bin \
-  ./build_alphacpu/bin/llama-bench \
-  -m /data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf \
-  -p 512 -n 1 -t 32 -r 3 --no-warmup -o md"
+ssh nv4090 "cd ~/WORK/llama.cpp && cmake -B build_alphacpu -DGGML_ALPHACPU=ON -DGGML_CUDA=OFF -DGGML_AVX512=ON -DGGML_ACCELERATE=ON -DCMAKE_BUILD_TYPE=Release"
+cmake --build <dir> -j$(nproc) --target llama-bench
 ```
 
-### Known issues (2026-05-25)
+**E2E benchmark:**
+```bash
+ssh nv4090 "cd ~/WORK/llama.cpp && LD_LIBRARY_PATH=<build>/bin ./build/bin/llama-bench -m /data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf -p 4096 -n 1 -t 32 -r 3 --no-warmup -o md"
+```
 
-**Critical: Single-entry B_packed cache kills performance.** `alphacpu_mul_mat.cpp` uses a single global `g_B_cache` entry keyed by `src0->data` pointer. A 7B model has 32 layers × 4 attention weight matrices = 128 unique weight tensors. Every `mul_mat` call causes a cache miss → `free()` + `aligned_alloc(64MB)` + F16→F32 repack, serialized on thread 0 while all other threads wait at the barrier. Per forward pass: 128 × 64MB = 8GB of alloc/free traffic.
+**Model:** `/data/shazihan/WORK/models/gguf/pruned-llama-2-7b-wanda_owl-fp16.gguf` (12.55 GiB, LLaMA-2 7B FP16). All dimensions (4096, 11008) are 128-aligned → 100% coverage.
 
-**Current e2e results (vs stock):** 9-10× slower for prompt processing, 178× slower for token generation (0.03 t/s vs 5.35 t/s). Detailed benchmarks in `optimized/benchmark_raw_data.md` section 14.
+## Documentation Index
 
-**Fix needed:** Replace the single-entry cache with a multi-entry cache (e.g., `std::unordered_map<const void*, B_packed_cache_entry>` or a small LRU). Each weight matrix should be packed once and reused across all forward passes. Additionally, the token-generation path (M < 128) needs a thin-M fast path that avoids full 128×128 GEMMs.
+Detailed findings, experiments, and analysis are organized in `docs/findings/`:
 
-**Standalone kernels are fine:** The standalone optimized binary (`optimized/alphaCPU_opt`) is 1.5-3.0× faster than MKL baseline for square matrices up to 2048³. The regression is purely in the llama.cpp glue layer (cache + packing), not in the GEMM kernels themselves.
+| File | Content |
+|------|---------|
+| `docs/findings/2026-05-26-optimization-summary.md` | Final summary: what we built, what worked, what didn't |
+| `docs/findings/2026-05-26-e2e-progression.md` | E2E benchmark progression across all milestones |
+| `docs/findings/2026-05-26-perf-analysis.md` | Perf profiling data and root cause analysis |
+| `docs/findings/2026-05-26-algorithm-analysis.md` | Why the 49-multiplication is memory-bound |
+| `docs/findings/2026-05-26-experiments-log.md` | Day-by-day log of all experiments |
+
+Design specs and implementation plans are in:
+- `docs/superpowers/specs/`
+- `docs/superpowers/plans/`
