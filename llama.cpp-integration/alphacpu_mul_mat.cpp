@@ -100,9 +100,8 @@ extern "C" void alphacpu_mul_mat_fast_path(
     const int total_chunks = M_blocks_total * N_blocks;
 
     // ========================================================================
-    // Setup phase (thread 0 only): get or build B_packed = W^T
+    // Setup phase (thread 0 only): ensure B_packed entries exist in cache
     // ========================================================================
-    const float * B_packed = nullptr;
     if (ith == 0) {
         const void * cache_key = src0->data;
 
@@ -132,10 +131,13 @@ extern "C" void alphacpu_mul_mat_fast_path(
         }
 
         ggml_threadpool_chunk_set(params->threadpool, nth);
-        B_packed = g_B_packed.find(cache_key)->second;  // guaranteed to exist (just inserted or found)
     }
 
     ggml_barrier(params->threadpool);
+
+    // Barrier ensures thread 0's map insertions are visible to all threads.
+    // Each thread independently looks up the cached pointer from the global map.
+    const float * B_packed = g_B_packed.find(src0->data)->second;
 
     // ========================================================================
     // Thread-local workspaces
