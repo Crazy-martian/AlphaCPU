@@ -512,3 +512,68 @@ Same as section 14. `build_alphacpu` rebuilt with updated `alphacpu_mul_mat.cpp`
 1. **Debug pp1024+ segfault** — run under GDB with debug symbols on server, check if crash is in `alphacpu_fast_large_block_multiply`, scatter loop, or downstream llama.cpp code
 2. **Profile pp512 hot path** — identify where the remaining 2× gap vs stock comes from (serial B-packing in thread 0, small-GEMM overhead, or load imbalance)
 3. **Thin-M fast path** for token generation (M < 128)
+
+---
+
+## 16. E2E: No B-Packing, On-the-Fly Extraction (2026-05-26)
+
+**Change:** Removed `pack_B_block`, `g_B_packed` cache, and all pre-packing infrastructure. B blocks are now extracted on-the-fly during the compute loop: F16→F32 via AVX-512, row-major, no transpose. Each thread extracts its own B blocks in parallel. Commit: `991b25a`.
+
+**Why:** B-packing (section 15) created a serial bottleneck (thread 0 packs all weights, 31 threads idle at barrier). The standalone optimized code (commit `909f398`) already proved on-the-fly extraction is faster. The packing also transposed B (column-major) while `fast_large_block_multiply` indexes it as row-major — a layout mismatch.
+
+**Code change:** 215 → 151 lines (-30%). No `<unordered_map>`, no `aligned_alloc`, no cache, no second barrier.
+
+### Results (32 threads, --no-warmup, 3 reps)
+
+**Stock baseline (re-run for fair comparison):**
+
+| Test | t/s |
+|------|-----|
+| pp512 | 94.80 ± 12.49 |
+| pp1024 | 99.66 ± 1.15 |
+| pp2048 | 84.89 ± 5.98 |
+| pp4096 | 79.84 ± 13.87 |
+| tg1 | 1.94-3.24 |
+
+**AlphaCPU (no B-packing):**
+
+| Test | t/s | Notes |
+|------|-----|-------|
+| pp512 | 66.10 ± 16.00 | 85.21 in isolated run (less server load) |
+| pp1024 | 56.41 ± 0.75 | 85.88 in isolated run |
+| pp2048 | 52.12 ± 0.97 | Stable |
+| pp4096 | 75.42 ± 16.67 | **0.94× of stock!** |
+| tg1 | 0.38-0.74 | Still poor (thin-M path needed) |
+
+### Comparison
+
+| Test | Stock t/s | AlphaCPU t/s | Ratio | Change from cache-fix (sec 15) |
+|------|----------|-------------|-------|-------------------------------|
+| pp512 | 94.80 | 66.10 | **0.70×** | 1.10× better (was 60.0) |
+| pp1024 | 99.66 | 56.41 | **0.57×** | SEGFAULT → working! |
+| pp2048 | 84.89 | 52.12 | **0.61×** | SEGFAULT → working! |
+| pp4096 | 79.84 | 75.42 | **0.94×** | SEGFAULT → near-parity! |
+| tg1 | 3.19 | 0.43 | **0.13×** | — |
+
+**Better isolated-run results (lower server load):**
+
+| Test | Stock t/s | AlphaCPU t/s | Ratio |
+|------|----------|-------------|-------|
+| pp512 | ~120 | 85.21 | 0.71× |
+| pp1024 | ~114 | 85.88 | 0.75× |
+
+### Analysis
+
+- **No more segfaults.** All prompt sizes complete successfully. The segfault in section 15 was caused by the column-major/row-major layout mismatch in the packed B cache — `fast_large_block_multiply` indexes sub-blocks assuming row-major, but `pack_B_block` stored them transposed.
+- **pp4096 at 94% of stock.** At large sizes, the 49-AlphaTensor decomposition's FLOP reduction nearly offsets the small-GEMM overhead. The on-the-fly B extraction parallelizes well across threads.
+- **pp512/1024 at 57-70% of stock.** At smaller prompt sizes, the per-chunk overhead (A extraction, B extraction+F16 conversion, scatter) is less amortized. The isolated-run results (71-75%) suggest server load accounts for ~10-15% of the gap.
+- **tg1 still poor (0.13×).** Single-token decode does full 128×128 GEMMs where a 1×4096 vec-dot would suffice. The B extraction overhead also doesn't amortize (only 1 M-block per mul_mat).
+- **Memory:** No additional memory beyond model + KV cache. Down from 8.6GB cached buffers.
+
+### Progression
+
+| Milestone | pp512 t/s | pp4096 t/s | Notes |
+|-----------|----------|-----------|-------|
+| Original integration (sec 14) | 14.73 | 15.22 | 9-10× slower, segfault at pp1024+ |
+| Multi-entry cache (sec 15) | 60.0 | SEGFAULT | 4.1× better pp512, pp1024+ broken |
+| **No B-packing (this section)** | **66-85** | **75.42** | **All sizes work, pp4096 at 0.94×** |
