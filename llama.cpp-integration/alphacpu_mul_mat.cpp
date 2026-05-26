@@ -114,21 +114,21 @@ extern "C" void alphacpu_mul_mat_fast_path(
             const size_t nb00        = src0->nb[0];
             const size_t total_bytes = (size_t)K_blocks * N_blocks * LB * LB * sizeof(float);
 
-            float * B_packed = (float *)aligned_alloc(64, total_bytes);
-            if (!B_packed) {
+            float * B_new = (float *)aligned_alloc(64, total_bytes);
+            if (!B_new) {
                 ggml_abort(__FILE__, __LINE__, "AlphaCPU: B_packed alloc failed");
             }
 
             for (int kk = 0; kk < K_blocks; ++kk) {
                 for (int nj = 0; nj < N_blocks; ++nj) {
-                    float * B_dst = B_packed +
+                    float * B_dst = B_new +
                             ((size_t)kk * N_blocks + nj) * LB * LB;
                     pack_B_block((const char *)src0->data, nb01, nb00,
                                  nj, kk, LB, src0_is_f16, B_dst);
                 }
             }
 
-            g_B_packed[cache_key] = B_packed;
+            g_B_packed[cache_key] = B_new;
         }
 
         ggml_threadpool_chunk_set(params->threadpool, nth);
