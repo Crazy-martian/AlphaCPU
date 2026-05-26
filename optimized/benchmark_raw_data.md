@@ -460,3 +460,55 @@ The AlphaCPU integration has a **severe performance regression** (9-10× for pro
 The single-entry cache must become a **multi-entry cache** (hash map keyed by `src0->data` pointer) so each weight matrix is packed exactly once and reused across all forward passes. Additionally, the token-generation path needs a **thin-M fast path** that avoids full 128×128 GEMMs when M < 128.
 
 Despite these integration issues, the standalone AlphaCPU GEMM kernel is verified fast (section 13): 1.5–3.0× faster than MKL for 512³–2048³ square matrices. The regression is purely in the llama.cpp glue layer.
+
+---
+
+## 15. E2E: Post-Cache-Fix Results (2026-05-26)
+
+**Change:** Single-entry `g_B_cache` replaced with `std::unordered_map<const void*, float*> g_B_packed` keyed by weight data pointer. Each weight tensor is packed exactly once. Commit: `f825ed1`.
+
+### Build
+
+Same as section 14. `build_alphacpu` rebuilt with updated `alphacpu_mul_mat.cpp`. Stock baseline (`build_baseline`) unchanged.
+
+### Results (32 threads, --no-warmup)
+
+**Stock baseline (re-run for comparison):**
+
+| Test | t/s |
+|------|-----|
+| pp512 | 120.05 ± 7.04 |
+| pp1024 | 113.83 ± 4.71 |
+| pp2048 | 109.47 ± 9.27 |
+| pp4096 | 109.35 ± 9.56 |
+| tg1 | 3.97-5.04 |
+
+**AlphaCPU (post-cache-fix, 3-run average):**
+
+| Test | t/s | Notes |
+|------|-----|-------|
+| pp512 | 60.0 ± 0.3 | Stable across 3 runs (59.7-60.3) |
+| tg1 | 0.70 ± 0.02 | 23× improvement from 0.03 |
+| pp1024 | SEGFAULT | Consistent crash, assertion in cache lookup passes |
+| pp2048 | SEGFAULT | Same |
+| pp4096 | SEGFAULT | Same |
+
+### Comparison (pp512 only)
+
+| Test | Stock t/s | AlphaCPU t/s | Ratio | Change from pre-fix |
+|------|----------|-------------|-------|-------------------|
+| pp512 | 120.05 | 60.0 | **2.0× slower** | 4.1× better (was 14.73) |
+| tg1 | 3.97 | 0.70 | **5.7× slower** | 23× better (was 0.03) |
+
+### Analysis
+
+- **Cache fix works:** pp512 improved from 14.73 → 60.0 t/s (4.1×). tg1 improved from 0.03 → 0.70 t/s (23×). The 8.6GB alloc/free traffic per forward pass is gone.
+- **Still behind stock:** At pp512, AlphaCPU is at 50% of stock (60 vs 120 t/s). The 49-AlphaTensor decomposition has ~2× theoretical FLOP advantage but the small-GEMM overhead and serial B-packing limit realized gains.
+- **pp1024+ segfault:** No `ggml_abort` fires (cache assertion passes). Crash is downstream of the cache lookup — likely in the compute loop or a subsequent layer's code. Does NOT reproduce at pp512. Possibly related to larger intermediate tensors (attention scores grow with M²) or a memory corruption in the scatter path that only manifests at higher M.
+- **tg1 still poor (0.70 vs 3.97 stock):** Full 128×128 GEMMs for single tokens waste 99.2% of compute. Thin-M fast path is the next priority for decode.
+
+### Next Steps
+
+1. **Debug pp1024+ segfault** — run under GDB with debug symbols on server, check if crash is in `alphacpu_fast_large_block_multiply`, scatter loop, or downstream llama.cpp code
+2. **Profile pp512 hot path** — identify where the remaining 2× gap vs stock comes from (serial B-packing in thread 0, small-GEMM overhead, or load imbalance)
+3. **Thin-M fast path** for token generation (M < 128)

@@ -137,7 +137,11 @@ extern "C" void alphacpu_mul_mat_fast_path(
 
     // Barrier ensures thread 0's map insertions are visible to all threads.
     // Each thread independently looks up the cached pointer from the global map.
-    const float * B_packed = g_B_packed.find(src0->data)->second;
+    auto bp_it = g_B_packed.find(src0->data);
+    if (bp_it == g_B_packed.end()) {
+        ggml_abort(__FILE__, __LINE__, "AlphaCPU: B_packed not found in cache after barrier");
+    }
+    const float * B_packed = bp_it->second;
 
     // ========================================================================
     // Thread-local workspaces
