@@ -58,7 +58,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
     const int total_chunks = M_blocks_total * N_blocks;
 
     const bool   src0_is_f16 = (src0->type == GGML_TYPE_F16);
-    const size_t nb01        = src0->nb[1];  // row stride
+    const size_t nb01        = src0->nb[1];  // weight row stride
     const size_t nb00        = src0->nb[0];  // element size
     const size_t nb11        = src1->nb[1];  // activation row stride
     const size_t nb_out      = dst->nb[1];   // output row stride
@@ -77,8 +77,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
     // ========================================================================
     static __thread float A_flat alignas(64)[LB * LB];
     static __thread float B_flat alignas(64)[LB * LB];
-
-    const int ldc_out = (int)(nb_out / sizeof(float));  // output row stride
+    static __thread float C_accum alignas(64)[LB * LB];
 
     // ========================================================================
     // Compute phase (all threads): atomic chunk dispatch
@@ -91,14 +90,12 @@ extern "C" void alphacpu_mul_mat_fast_path(
         const bool is_tail = (mi == M_blocks_full && M_tail_rows > 0);
         const int M_block_rows = is_tail ? M_tail_rows : LB;
 
-        // Output block pointer (W-scatter writes directly here)
-        float * C_out = (float *)((char *)dst->data +
-                (int64_t)mi * LB * nb_out +
-                (int64_t)nj * LB * sizeof(float));
+        memset(C_accum, 0, LB * LB * sizeof(float));
 
+        // Hoist is_tail branch outside kk loop — removes inner-loop branch
         if (is_tail) {
             for (int kk = 0; kk < K_blocks; ++kk) {
-                // Extract A block (tail: zero-pad, only M_tail_rows valid)
+                // Extract A block (tail: zero-pad)
                 memset(A_flat, 0, LB * LB * sizeof(float));
                 for (int r = 0; r < M_tail_rows; ++r) {
                     const float * src = (const float *)(
@@ -107,7 +104,6 @@ extern "C" void alphacpu_mul_mat_fast_path(
                             (int64_t)kk * LB * sizeof(float));
                     memcpy(&A_flat[r * LB], src, LB * sizeof(float));
                 }
-
                 // Extract B block on-the-fly (row-major, F16→FP32)
                 if (src0_is_f16) {
                     for (int r = 0; r < LB; ++r) {
@@ -130,8 +126,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
                         memcpy(&B_flat[r * LB], src, LB * sizeof(float));
                     }
                 }
-
-                alphacpu_fast_large_block_multiply(A_flat, B_flat, C_out, ldc_out);
+                alphacpu_fast_large_block_multiply(A_flat, B_flat, C_accum);
             }
         } else {
             for (int kk = 0; kk < K_blocks; ++kk) {
@@ -143,7 +138,6 @@ extern "C" void alphacpu_mul_mat_fast_path(
                             (int64_t)kk * LB * sizeof(float));
                     memcpy(&A_flat[r * LB], src, LB * sizeof(float));
                 }
-
                 // Extract B block on-the-fly (row-major, F16→FP32)
                 if (src0_is_f16) {
                     for (int r = 0; r < LB; ++r) {
@@ -166,9 +160,16 @@ extern "C" void alphacpu_mul_mat_fast_path(
                         memcpy(&B_flat[r * LB], src, LB * sizeof(float));
                     }
                 }
-
-                alphacpu_fast_large_block_multiply(A_flat, B_flat, C_out, ldc_out);
+                alphacpu_fast_large_block_multiply(A_flat, B_flat, C_accum);
             }
+        }
+
+        // Scatter C_accum into output
+        for (int r = 0; r < M_block_rows; ++r) {
+            float * dst_ptr = (float *)((char *)dst->data +
+                    ((int64_t)mi * LB + r) * nb_out +
+                    (int64_t)nj * LB * sizeof(float));
+            memcpy(dst_ptr, &C_accum[r * LB], LB * sizeof(float));
         }
 
         if (nth >= total_chunks)
