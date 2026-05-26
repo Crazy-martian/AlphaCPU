@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <unordered_map>
 
 #ifdef __AVX512F__
 
@@ -13,11 +14,10 @@
 // identifies each weight matrix. A single-entry cache covers token generation
 // where the same weights are reused across consecutive forward passes.
 // ============================================================================
-struct B_packed_cache_entry {
-    const void * key;   // src0->data
-    float      * data;  // B_packed buffer (aligned_alloc)
-};
-static B_packed_cache_entry g_B_cache = {nullptr, nullptr};
+// Multi-entry cache: key = src0->data pointer, value = packed B buffer.
+// Populated lazily on first encounter of each weight tensor.
+// Read-only after the first forward pass — no mutex needed.
+static std::unordered_map<const void*, float*> g_B_packed;
 
 // ============================================================================
 // Shape check
@@ -105,12 +105,9 @@ extern "C" void alphacpu_mul_mat_fast_path(
     if (ith == 0) {
         const void * cache_key = src0->data;
 
-        if (g_B_cache.key == cache_key && g_B_cache.data != nullptr) {
-            // Cache hit — same weight tensor as last call
-        } else {
-            // Cache miss — free old entry, pack new one
-            free(g_B_cache.data);
-
+        auto it = g_B_packed.find(cache_key);
+        if (it == g_B_packed.end()) {
+            // Cache miss — first time seeing this weight tensor
             const bool   src0_is_f16 = (src0->type == GGML_TYPE_F16);
             const size_t nb01        = src0->nb[1];
             const size_t nb00        = src0->nb[0];
@@ -130,8 +127,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
                 }
             }
 
-            g_B_cache.key  = cache_key;
-            g_B_cache.data = B_packed;
+            g_B_packed[cache_key] = B_packed;
         }
 
         ggml_threadpool_chunk_set(params->threadpool, nth);
@@ -139,7 +135,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
 
     ggml_barrier(params->threadpool);
 
-    const float * B_packed = g_B_cache.data;
+    const float * B_packed = g_B_packed.find(src0->data)->second;
 
     // ========================================================================
     // Thread-local workspaces
