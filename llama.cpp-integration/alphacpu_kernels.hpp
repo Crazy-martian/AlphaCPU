@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <math.h>
 
+#ifdef ALPHACPU_USE_MKL
+#include <mkl.h>
+#endif
+
 #ifdef __AVX512F__
 
 // ============================================================================
@@ -606,7 +610,12 @@ static inline void alphacpu_fast_large_block_multiply(
         alphacpu_linear_combination_stride(B_blocks, alphacpu_V[k], B_ws, SB, SB, LB);
 
         // Base GEMM: M_k = A'_k × B'_k
+#ifdef ALPHACPU_USE_MKL
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                    SB, SB, SB, 1.0f, A_ws, SB, B_ws, SB, 0.0f, M_ws, SB);
+#else
         ALPHACPU_GEMM_KERNEL(A_ws, SB, B_ws, SB, M_ws, SB, 0);
+#endif
 
         // Fused W-scatter: for each output sub-block i with W[i][k] != 0,
         // C_subblock_i += W[i][k] * M_k
