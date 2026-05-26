@@ -576,11 +576,10 @@ static inline void alphacpu_linear_combination(
 
 // ============================================================================
 // Fused fast_large_block_multiply: U/V→GEMM→W
-// A, B: 128×128 row-major matrices
-// C: output matrix, row-major with stride ldc (C += A × B)
+// Uses thread_local workspaces. Caller provides A (128×128), B (128×128), C (128×128).
 // ============================================================================
 static inline void alphacpu_fast_large_block_multiply(
-    const float* A, const float* B, float* C, int ldc = ALPHACPU_LARGE_BLOCK_ROWS)
+    const float* A, const float* B, float* C)
 {
     const float* A_blocks[16];
     const float* B_blocks[16];
@@ -617,12 +616,12 @@ static inline void alphacpu_fast_large_block_multiply(
 
             int dest_row = (i >> 2) * SB;
             int dest_col = (i & 3) * SB;
-            float* C_dest = C + dest_row * ldc + dest_col;
+            float* C_dest = C + dest_row * LB + dest_col;
 
             __m512 coeff_vec = _mm512_set1_ps(coeff);
             for (int r = 0; r < SB; ++r) {
                 const float* src = M_ws + r * SB;
-                float* dst = C_dest + r * ldc;
+                float* dst = C_dest + r * LB;
                 for (int c = 0; c < SB; c += ALPHACPU_AVX512_FLOAT_WIDTH) {
                     __m512 sv = _mm512_loadu_ps(&src[c]);
                     __m512 dv = _mm512_loadu_ps(&dst[c]);
