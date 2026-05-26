@@ -102,6 +102,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
     // ========================================================================
     // Setup phase (thread 0 only): get or build B_packed = W^T
     // ========================================================================
+    const float * B_packed = nullptr;
     if (ith == 0) {
         const void * cache_key = src0->data;
 
@@ -131,11 +132,10 @@ extern "C" void alphacpu_mul_mat_fast_path(
         }
 
         ggml_threadpool_chunk_set(params->threadpool, nth);
+        B_packed = g_B_packed.find(cache_key)->second;  // guaranteed to exist (just inserted or found)
     }
 
     ggml_barrier(params->threadpool);
-
-    const float * B_packed = g_B_packed.find(src0->data)->second;
 
     // ========================================================================
     // Thread-local workspaces
@@ -202,7 +202,7 @@ extern "C" void alphacpu_mul_mat_fast_path(
     // All threads must finish compute before thread 0 touches cache metadata
     ggml_barrier(params->threadpool);
 
-    // B_packed stays in cache — freed on next cache miss or process exit
+    // B_packed buffers persist for process lifetime (lazily populated, never freed)
 }
 
 #endif // __AVX512F__
